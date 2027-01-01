@@ -114,7 +114,26 @@ func NewHopConn(sessionID uint32, isServer bool, conn *net.UDPConn, codec *Codec
 	}
 	h.active = slot
 	go h.readLoop(slot)
+	if isServer {
+		go h.serverRTCPLoop()
+	}
 	return h
+}
+
+// serverRTCPLoop sends periodic asymmetric 64B SRTCP Sender Reports independently of client RR timing
+// (avoids a detectable 1-RTT ping-pong echo pattern).
+func (h *HopConn) serverRTCPLoop() {
+	t := time.NewTimer(jitterMs(6000, 4000)) // 4..8s
+	defer t.Stop()
+	for {
+		select {
+		case <-h.closeCh:
+			return
+		case <-t.C:
+			_ = h.SendRTCP()
+			t.Reset(jitterMs(6000, 4000))
+		}
+	}
 }
 
 // SetUDPHandler registers a callback for FrameUDP payloads.
@@ -481,7 +500,6 @@ func (h *HopConn) readLoop(slot *udpSlot) {
 			h.lastRxUnix.Store(time.Now().UnixNano())
 			if h.isServer {
 				h.promotePendingServerSlot(slot, addr)
-				_ = h.sendRTCPOnSlot(slot)
 			}
 			continue
 		}
@@ -515,7 +533,7 @@ func (h *HopConn) readLoop(slot *udpSlot) {
 			if fn != nil {
 				cp := make([]byte, len(payload))
 				copy(cp, payload)
-				fn(cp)
+				go fn(cp)
 			}
 		case FrameKeepalive:
 			if h.isServer {

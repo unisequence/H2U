@@ -240,12 +240,19 @@ func (c *Codec) Seal(dst []byte, dir uint8, seq uint64, frameType uint8, payload
 	dst = dst[:total]
 	seqBase, tsBase := c.rtpBases(dir)
 	wireSeq := seqBase + uint16(seq)
-	// Real 90 kHz monotonic RTP clock (decoupled from packet sequence number).
-	wireTS := tsBase + uint32(time.Since(c.startTime).Microseconds()*9/100)
+	// Real 90 kHz video clock quantized to 33ms frames (~3000 ticks/frame, matching 30fps WebRTC video).
+	frameIdx := uint32(time.Since(c.startTime).Milliseconds() / 33)
+	wireTS := tsBase + frameIdx*3000
+
+	// Set RTP Marker bit (M=1) on sub-MTU packets (end of burst/frame, like real H.264/VP8 RTP).
+	ptByte := c.PayloadType
+	if len(payload) < 1100 {
+		ptByte |= 0x80
+	}
 
 	hdr := dst[:OuterHeaderLen]
 	hdr[0] = 0x80
-	hdr[1] = c.PayloadType
+	hdr[1] = ptByte
 	binary.BigEndian.PutUint16(hdr[2:4], wireSeq)
 	binary.BigEndian.PutUint32(hdr[4:8], wireTS)
 	binary.BigEndian.PutUint32(hdr[8:12], c.SessionID)
@@ -298,7 +305,7 @@ func (c *Codec) OpenInPlace(pkt []byte, expectedDir uint8) (frameType uint8, pay
 	if len(pkt) < MinPacketLen {
 		return 0, nil, 0, ErrShortPacket
 	}
-	if pkt[0] != 0x80 || pkt[1] != c.PayloadType {
+	if pkt[0] != 0x80 || (pkt[1]&0x7f) != c.PayloadType {
 		return 0, nil, 0, ErrBadHeader
 	}
 	sid := binary.BigEndian.Uint32(pkt[8:12])
@@ -326,52 +333,63 @@ func (c *Codec) OpenInPlace(pkt []byte, expectedDir uint8) (frameType uint8, pay
 	return plain[0], plain[1:], seq, nil
 }
 
-// IsRTCPPacket checks RFC 5761 RTP/RTCP mux header (V=2, PT=200 SR or 201 RR).
+// IsRTCPPacket checks RFC 5761 RTP/RTCP mux header (V=2, RC=1, PT=200 SR or 201 RR).
 func IsRTCPPacket(pkt []byte) bool {
-	return len(pkt) >= OuterHeaderLen+AEADTagLen && pkt[0] == 0x80 && (pkt[1] == RTCPTypeSR || pkt[1] == RTCPTypeRR)
+	return len(pkt) >= 8+4+AEADTagLen && (pkt[0]&0xC0) == 0x80 && (pkt[1] == RTCPTypeSR || pkt[1] == RTCPTypeRR)
 }
 
-// SealRTCP encodes an encrypted SRTCP-like Sender Report (server->client) or Receiver Report (client->server)
-// with a valid RFC 3550/5761 12-byte outer header (matching the active RTP SSRC).
+// SealRTCP encodes an RFC 3550 / RFC 3711 SRTCP-formatted Sender Report (server->client, 64B)
+// or Receiver Report (client->server, 40B) with RC=1, matching SSRC, and the 4-byte SRTCP index
+// (with E-bit set) placed immediately before the 16-byte authentication tag.
 func (c *Codec) SealRTCP(dst []byte, dir uint8, rtcpSeq uint64, payload []byte) []byte {
-	// Pad payload so total packet length is a multiple of 4 bytes (RFC 3550 RTCP word alignment).
-	padLen := (4 - ((len(payload) + AEADTagLen) % 4)) % 4
-	plainLen := len(payload) + padLen
-	total := OuterHeaderLen + plainLen + AEADTagLen
+	// Asymmetric RFC-realistic lengths: RR (RC=1) = 40B, SR (RC=1) = 64B (both 32-bit aligned).
+	const rtcpHdrLen = 8
+	const srtcpIdxLen = 4
+	plainLen := 12 // 8 + 12 + 4 + 16 = 40 bytes for RR
+	rtcpType := RTCPTypeRR
+	rtcpDir := DirRTCPC2S
+	idxBase := c.rtcpBaseC2S
+	if dir == DirServerToClient {
+		plainLen = 36 // 8 + 36 + 4 + 16 = 64 bytes for SR
+		rtcpType = RTCPTypeSR
+		rtcpDir = DirRTCPS2C
+		idxBase = c.rtcpBaseS2C
+	}
+	total := rtcpHdrLen + plainLen + srtcpIdxLen + AEADTagLen
 	if cap(dst) < total {
 		dst = make([]byte, total)
 	}
 	dst = dst[:total]
 
-	rtcpType := RTCPTypeRR
-	rtcpDir := DirRTCPC2S
-	idxBase := c.rtcpBaseC2S
-	if dir == DirServerToClient {
-		rtcpType = RTCPTypeSR
-		rtcpDir = DirRTCPS2C
-		idxBase = c.rtcpBaseS2C
-	}
+	// 8-byte RFC 3550 RTCP header: V=2, P=0, RC=1 (0x81), PT=200/201, length=(total/4)-1, SSRC.
+	dst[0] = 0x81
+	dst[1] = rtcpType
+	binary.BigEndian.PutUint16(dst[2:4], uint16(total/4-1))
+	binary.BigEndian.PutUint32(dst[4:8], c.SessionID)
 
-	hdr := dst[:OuterHeaderLen]
-	hdr[0] = 0x80
-	hdr[1] = rtcpType
-	binary.BigEndian.PutUint16(hdr[2:4], uint16(total/4-1))
-	binary.BigEndian.PutUint32(hdr[4:8], c.SessionID)
-	binary.BigEndian.PutUint32(hdr[8:12], idxBase+uint32(rtcpSeq))
+	// 4-byte SRTCP index with E-bit (0x80000000) placed right before the 16-byte AEAD tag (RFC 3711 §3.4).
+	idxVal := uint32(0x80000000) | ((idxBase + uint32(rtcpSeq)) & 0x7fffffff)
+	var aad [rtcpHdrLen + srtcpIdxLen]byte
+	copy(aad[:rtcpHdrLen], dst[:rtcpHdrLen])
+	binary.BigEndian.PutUint32(aad[rtcpHdrLen:], idxVal)
 
-	plain := dst[OuterHeaderLen : OuterHeaderLen+plainLen]
+	// Build plaintext report body and encrypt into dst[8 : 8+plainLen], then place SRTCP index + tag.
+	plain := make([]byte, plainLen)
 	copy(plain, payload)
-	for i := len(payload); i < plainLen; i++ {
-		plain[i] = 0
-	}
-
-	nonce := makeNonce(rtcpDir, c.Epoch, uint64(uint32(rtcpSeq)))
-	return c.aead.Seal(hdr, nonce[:], plain, hdr)
+	nonce := makeNonce(rtcpDir, c.Epoch, uint64(uint32(rtcpSeq)&0x7fffffff))
+	sealed := c.aead.Seal(nil, nonce[:], plain, aad[:])
+	// sealed = ciphertext[plainLen] || tag[16]
+	copy(dst[rtcpHdrLen:rtcpHdrLen+plainLen], sealed[:plainLen])
+	binary.BigEndian.PutUint32(dst[rtcpHdrLen+plainLen:rtcpHdrLen+plainLen+srtcpIdxLen], idxVal)
+	copy(dst[rtcpHdrLen+plainLen+srtcpIdxLen:], sealed[plainLen:])
+	return dst
 }
 
-// OpenRTCPInPlace authenticates and verifies replay on an incoming SRTCP-like packet.
+// OpenRTCPInPlace authenticates and verifies replay on an incoming RFC 3711 SRTCP-formatted packet.
 func (c *Codec) OpenRTCPInPlace(pkt []byte, expectedDir uint8) error {
-	if !IsRTCPPacket(pkt) {
+	const rtcpHdrLen = 8
+	const srtcpIdxLen = 4
+	if !IsRTCPPacket(pkt) || len(pkt)%4 != 0 {
 		return ErrBadHeader
 	}
 	expectedType := RTCPTypeRR
@@ -382,15 +400,38 @@ func (c *Codec) OpenRTCPInPlace(pkt []byte, expectedDir uint8) error {
 		rtcpDir = DirRTCPS2C
 		idxBase = c.rtcpBaseS2C
 	}
-	if pkt[1] != expectedType {
+	if pkt[0] != 0x81 || pkt[1] != expectedType {
+		return ErrBadHeader
+	}
+	if int(binary.BigEndian.Uint16(pkt[2:4])+1)*4 != len(pkt) {
 		return ErrBadHeader
 	}
 	if binary.BigEndian.Uint32(pkt[4:8]) != c.SessionID {
 		return ErrBadHeader
 	}
-	rtcpSeq := uint64(binary.BigEndian.Uint32(pkt[8:12]) - idxBase)
+	tagOff := len(pkt) - AEADTagLen
+	idxOff := tagOff - srtcpIdxLen
+	if idxOff <= rtcpHdrLen {
+		return ErrShortPacket
+	}
+	idxVal := binary.BigEndian.Uint32(pkt[idxOff:tagOff])
+	if (idxVal & 0x80000000) == 0 {
+		return ErrBadHeader
+	}
+	rtcpSeq := uint64(((idxVal & 0x7fffffff) - (idxBase & 0x7fffffff)) & 0x7fffffff)
+
+	var aad [rtcpHdrLen + srtcpIdxLen]byte
+	copy(aad[:rtcpHdrLen], pkt[:rtcpHdrLen])
+	binary.BigEndian.PutUint32(aad[rtcpHdrLen:], idxVal)
+
+	// Reassemble ciphertext||tag for Go AEAD.Open.
+	ctLen := idxOff - rtcpHdrLen
+	combined := make([]byte, ctLen+AEADTagLen)
+	copy(combined[:ctLen], pkt[rtcpHdrLen:idxOff])
+	copy(combined[ctLen:], pkt[tagOff:])
+
 	nonce := makeNonce(rtcpDir, c.Epoch, rtcpSeq)
-	if _, err := c.aead.Open(pkt[OuterHeaderLen:OuterHeaderLen], nonce[:], pkt[OuterHeaderLen:], pkt[:OuterHeaderLen]); err != nil {
+	if _, err := c.aead.Open(combined[:0], nonce[:], combined, aad[:]); err != nil {
 		return ErrAuthFailed
 	}
 	if !c.rtcpReplay.CheckAndMark(rtcpSeq) {

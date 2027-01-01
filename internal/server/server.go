@@ -494,10 +494,13 @@ func (s *Server) serveKCPSession(sess *activeSession) {
 		log.Printf("[server] session %08x terminated", sess.id)
 	}()
 
+	// Bound initial KCP accept so abandoned /session calls never leak UDP sockets or goroutines.
+	_ = sess.kcpListener.SetDeadline(time.Now().Add(15 * time.Second))
 	kcpConn, err := sess.kcpListener.AcceptKCP()
 	if err != nil {
 		return
 	}
+	_ = sess.kcpListener.SetDeadline(time.Time{})
 	proto.TuneKCP(kcpConn, s.cfg.KCPWindow)
 
 	smuxSess, err := smux.Server(kcpConn, proto.SmuxConfig())

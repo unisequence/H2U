@@ -106,15 +106,11 @@ func New(cfg Config) (*Client, error) {
 				var d net.Dialer
 				return d.DialContext(ctx, network, addr)
 			},
-			ReadIdleTimeout: 45 * time.Second,
-			PingTimeout:     15 * time.Second,
 		}
 	} else {
 		td := newTLSDialer(cfg.SNI, cfg.Insecure, cfg.Fingerprint)
 		tr = &http2.Transport{
-			DialTLSContext:  td.DialTLSContext,
-			ReadIdleTimeout: 45 * time.Second,
-			PingTimeout:     15 * time.Second,
+			DialTLSContext: td.DialTLSContext,
 		}
 	}
 
