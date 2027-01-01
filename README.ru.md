@@ -1,6 +1,6 @@
 # H2U
 
-[English](README.md) | **Русский**
+[English](README.md) | **Русский** | [Спецификация (EN)](SPEC.md)
 
 H2U (*HTTP/2-to-UDP*, кодовое имя *Uranium Hydride*) — экспериментальный прокси-транспорт на Go. Протокол разделяет управляющий канал и передачу данных: первичная установка сессии и обмен ключами проходят один раз по обычному HTTP/2 за `nginx` на `:443`, после чего TCP-соединение закрывается, а весь дальнейший трафик (включая смену портов и завершение сессии) идёт по UDP с маскировкой под WebRTC/SDES-SRTP (`STUN Binding` + `RTP/RTCP mux` + `ChaCha20-Poly1305`). Если UDP заблокирован или отвалился, трафик автоматически переезжает в HTTP/2-поток на том же эндпоинте.
 
@@ -38,7 +38,9 @@ H2U (*HTTP/2-to-UDP*, кодовое имя *Uranium Hydride*) — экспер�
 make build          # linux/amd64 -> bin/h2u
 make build-arm64    # OpenWrt aarch64 (Filogic и т.д.) -> bin/h2u-linux-arm64
 make build-mipsel   # OpenWrt mipsel_24kc (MT7621 и т.д.) -> bin/h2u-linux-mipsel
-make test           # unit + e2e тесты (UDP, прыжок порта на лету, raw UDP, H2-фолбек)
+make build-windows  # windows/amd64 -> bin/h2u-windows-amd64.exe
+make release        # сборка под все платформы + bin/SHA256SUMS
+make test           # unit + e2e тесты с -race
 ```
 
 ## Настройка сервера (за nginx)
@@ -58,17 +60,25 @@ location /h2u/ {
 }
 ```
 
-Запуск:
+Запуск сервера (поддерживает мульти-юзерный `users` / `users_file` с перечитыванием по `kill -HUP` без рестарта и лимитом `max_sessions`):
 
 ```sh
-./bin/h2u server -c /etc/h2u/server.json
+./bin/h2u gen-token                                      # сгенерировать случайный токен
+./bin/h2u server -c /etc/h2u/server.json                 # запустить сервер
+./bin/h2u share -c /etc/h2u/server.json -host example.com -user router-home
 ```
 
 Можно работать и без `nginx` напрямую по TLS 1.3 — для этого укажите `"h2c": false`, `cert_file` и `key_file`.
 
 ## Настройка клиента
 
-Скопируйте [examples/client.example.json](examples/client.example.json) в `client.json`, впишите `server_url`, `server_udp_ip` и тот же `psk`, затем запустите:
+Запуск напрямую по ссылке `h2u://` (без JSON-файла):
+
+```sh
+./bin/h2u client -u "h2u://<token>@example.com:443?udp_ip=1.2.3.4#home" -l 127.0.0.1:10808
+```
+
+Либо скопируйте [examples/client.example.json](examples/client.example.json) в `client.json` и запустите:
 
 ```sh
 ./bin/h2u client -c client.json

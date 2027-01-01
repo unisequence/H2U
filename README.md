@@ -1,6 +1,6 @@
 # H2U
 
-**English** | [Русский](README.ru.md)
+**English** | [Русский](README.ru.md) | [Protocol Spec](SPEC.md)
 
 H2U (*HTTP/2-to-UDP*, a.k.a. *Uranium Hydride*) is an experimental proxy transport written in Go. It splits control signaling and data delivery: initial session setup and key exchange happen once over ordinary HTTP/2 behind `nginx` on `:443`, after which the TCP connection goes idle and bulk traffic—including port rotation and teardown—runs over UDP masked as WebRTC/SDES-SRTP (`STUN Binding` + `RTP/RTCP mux` + `ChaCha20-Poly1305`). When UDP is blocked or throttled, traffic falls back to the same HTTP/2 endpoint.
 
@@ -38,7 +38,9 @@ Requires Go 1.26+ (or let the Go toolchain auto-download it via `go.mod`).
 make build          # linux/amd64 -> bin/h2u
 make build-arm64    # OpenWrt aarch64 (Filogic, etc.) -> bin/h2u-linux-arm64
 make build-mipsel   # OpenWrt mipsel_24kc (MT7621, etc.) -> bin/h2u-linux-mipsel
-make test           # unit + e2e tests (UDP, mid-stream port hop, raw UDP, H2 fallback)
+make build-windows  # windows/amd64 -> bin/h2u-windows-amd64.exe
+make release        # build all platforms + bin/SHA256SUMS
+make test           # unit + e2e tests with -race
 ```
 
 ## Server setup (behind nginx)
@@ -58,17 +60,25 @@ location /h2u/ {
 }
 ```
 
-Run the server:
+Run the server (supports multi-user `users` / `users_file` with `kill -HUP` hot-reload and per-user `max_sessions`):
 
 ```sh
-./bin/h2u server -c /etc/h2u/server.json
+./bin/h2u gen-token                                      # generate random token
+./bin/h2u server -c /etc/h2u/server.json                 # run server
+./bin/h2u share -c /etc/h2u/server.json -host example.com -user router-home
 ```
 
 Direct TLS 1.3 mode (without `nginx`) is also supported by setting `"h2c": false` along with `cert_file` and `key_file`.
 
 ## Client setup
 
-Copy [examples/client.example.json](examples/client.example.json) to `client.json`, fill in `server_url`, `server_udp_ip`, and the matching `psk`, then run:
+Start directly from a `h2u://` URI (no config file needed):
+
+```sh
+./bin/h2u client -u "h2u://<token>@example.com:443?udp_ip=1.2.3.4#home" -l 127.0.0.1:10808
+```
+
+Or copy [examples/client.example.json](examples/client.example.json) to `client.json` and run:
 
 ```sh
 ./bin/h2u client -c client.json

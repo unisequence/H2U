@@ -84,6 +84,7 @@ type HopConn struct {
 	readDeadline atomic.Value // time.Time
 	lastRxUnix   atomic.Int64
 	lastTxUnix   atomic.Int64
+	dataBytes    atomic.Uint64
 
 	closeOnce sync.Once
 	closeCh   chan struct{}
@@ -200,6 +201,16 @@ func (h *HopConn) LastTx() time.Time {
 	return time.Unix(0, ns)
 }
 
+// DataBytes returns the number of payload bytes (KCP + UDP) transferred since the last ResetDataBytes.
+func (h *HopConn) DataBytes() uint64 {
+	return h.dataBytes.Load()
+}
+
+// ResetDataBytes zeroes the payload byte counter (called after a successful port hop).
+func (h *HopConn) ResetDataBytes() {
+	h.dataBytes.Store(0)
+}
+
 // SendFrame encrypts and sends an arbitrary H2U frame on the currently active slot.
 func (h *HopConn) SendFrame(frameType uint8, payload []byte) error {
 	h.mu.RLock()
@@ -227,6 +238,9 @@ func (h *HopConn) sendOnSlot(slot *udpSlot, frameType uint8, payload []byte) err
 	PutBuf(bp)
 	if err == nil {
 		h.lastTxUnix.Store(time.Now().UnixNano())
+		if frameType == FrameKCP || frameType == FrameUDP {
+			h.dataBytes.Add(uint64(len(payload)))
+		}
 	}
 	return err
 }
@@ -519,6 +533,7 @@ func (h *HopConn) readLoop(slot *udpSlot) {
 
 		switch ftype {
 		case FrameKCP:
+			h.dataBytes.Add(uint64(len(payload)))
 			cp := make([]byte, len(payload))
 			copy(cp, payload)
 			select {
@@ -527,6 +542,7 @@ func (h *HopConn) readLoop(slot *udpSlot) {
 				// Drop on extreme backpressure; KCP will retransmit.
 			}
 		case FrameUDP:
+			h.dataBytes.Add(uint64(len(payload)))
 			h.mu.RLock()
 			fn := h.onUDP
 			h.mu.RUnlock()

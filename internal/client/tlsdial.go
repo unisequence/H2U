@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -12,6 +13,11 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 )
+
+type tcpDialError struct{ err error }
+
+func (e tcpDialError) Error() string { return e.err.Error() }
+func (e tcpDialError) Unwrap() error { return e.err }
 
 // Default non-Chrome TLS fingerprint fallback order (avoids over-saturated Chrome uTLS).
 var autoProfiles = []string{"firefox", "safari", "ios", "native"}
@@ -75,6 +81,11 @@ func (d *tlsDialer) DialTLSContext(ctx context.Context, network, addr string, _ 
 			return conn, nil
 		}
 		lastErr = err
+		// Do not rotate TLS fingerprint on raw TCP/DNS network outages (WAN flap, DNS timeout).
+		var te tcpDialError
+		if errors.As(err, &te) {
+			return nil, fmt.Errorf("h2u tcp dial failed: %w", err)
+		}
 		if len(d.profiles) > 1 {
 			log.Printf("[tls] profile %s handshake failed (%v), trying next profile", prof, err)
 		}
@@ -86,7 +97,7 @@ func (d *tlsDialer) dialWithProfile(ctx context.Context, network, addr, sni, pro
 	dialer := &net.Dialer{Timeout: 8 * time.Second}
 	rawConn, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
-		return nil, err
+		return nil, tcpDialError{err: err}
 	}
 
 	if prof == "native" {

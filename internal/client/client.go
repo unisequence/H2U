@@ -41,6 +41,7 @@ type Config struct {
 	ForceFallback bool   `json:"force_fallback"` // force HTTP/2 fallback (skip UDP, useful for testing)
 	HopMinSec     int    `json:"hop_min_sec"`    // override server hop interval (0 = use server default)
 	HopMaxSec     int    `json:"hop_max_sec"`
+	HopMB         int    `json:"hop_mb"`         // also hop after transferring N MiB (0 = disabled, default 500)
 	KCPWindow     int    `json:"kcp_wnd"`        // KCP send/recv window in packets (0 = 1024)
 	DataShards    int    `json:"data_shards"`    // optional FEC data shards (must match server)
 	ParityShards  int    `json:"parity_shards"`  // optional FEC parity shards (must match server)
@@ -96,6 +97,9 @@ func New(cfg Config) (*Client, error) {
 	}
 	if cfg.KCPWindow <= 0 {
 		cfg.KCPWindow = 1024
+	}
+	if cfg.HopMB == 0 {
+		cfg.HopMB = 500
 	}
 
 	var tr http.RoundTripper
@@ -587,6 +591,7 @@ func (c *Client) ForceHop() error {
 		c.pt = newPT
 	}
 	c.mu.Unlock()
+	hc.ResetDataBytes()
 
 	log.Printf("[client] hopped seamlessly -> epoch=%d udp=%s ssrc=%08x pt=0x%02x", hr.Epoch, newPeer, wireSSRC, newPT)
 	return nil
@@ -600,16 +605,44 @@ func (c *Client) udpMaintenanceLoop(ctx context.Context, sid uint32, hc *proto.H
 	hopTimer := time.NewTimer(randDuration(time.Duration(hopMin)*time.Second, time.Duration(hopMax)*time.Second))
 	defer hopTimer.Stop()
 
+	// Volume-based hop threshold (jittered +-20% around HopMB so transfers don't hop on exact byte multiples).
+	nextHopBytes := func() uint64 {
+		if c.cfg.HopMB <= 0 {
+			return 0
+		}
+		base := uint64(c.cfg.HopMB) * 1024 * 1024
+		span := base / 5
+		if span == 0 {
+			return base
+		}
+		return base - span + uint64(randDuration(0, time.Duration(2*span)))
+	}
+	volLimit := nextHopBytes()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-rtcpTimer.C:
 			_ = hc.SendRTCP()
+			// Check volume-based hop trigger on every RTCP tick (every 3..6s).
+			if volLimit > 0 && hc.DataBytes() >= volLimit {
+				if err := c.ForceHop(); err != nil {
+					log.Printf("[client] volume hop failed: %v", err)
+				} else {
+					volLimit = nextHopBytes()
+					hopTimer.Reset(randDuration(time.Duration(hopMin)*time.Second, time.Duration(hopMax)*time.Second))
+				}
+			}
 			rtcpTimer.Reset(randDuration(3*time.Second, 6*time.Second))
 		case <-hopTimer.C:
-			if err := c.ForceHop(); err != nil {
-				log.Printf("[client] scheduled hop failed: %v", err)
+			// Skip idle hops when almost no payload moved (< 64 KiB) so idle tunnels stay quiet in NetFlow.
+			if hc.DataBytes() >= 64*1024 {
+				if err := c.ForceHop(); err != nil {
+					log.Printf("[client] scheduled hop failed: %v", err)
+				} else {
+					volLimit = nextHopBytes()
+				}
 			}
 			hopTimer.Reset(randDuration(time.Duration(hopMin)*time.Second, time.Duration(hopMax)*time.Second))
 		case <-sess.CloseChan():

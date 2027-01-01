@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -25,21 +26,29 @@ import (
 	"golang.org/x/net/http2/h2c"
 )
 
+// UserConfig defines a named client token and optional concurrent session limit.
+type UserConfig struct {
+	Token       string `json:"token"`
+	MaxSessions int    `json:"max_sessions,omitempty"` // 0 = unlimited
+}
+
 // Config holds H2U server configuration.
 type Config struct {
-	Listen       string `json:"listen"`        // e.g. "127.0.0.1:18443" (h2c behind nginx) or ":443" (direct TLS)
-	H2C          bool   `json:"h2c"`           // true when behind nginx reverse proxy
-	CertFile     string `json:"cert_file"`     // required if H2C == false
-	KeyFile      string `json:"key_file"`      // required if H2C == false
-	PSK          string `json:"psk"`           // pre-shared secret token
-	UDPBindIP    string `json:"udp_bind_ip"`   // e.g. "0.0.0.0" or "127.0.0.1"
-	UDPPortMin   int    `json:"udp_port_min"`
-	UDPPortMax   int    `json:"udp_port_max"`
-	HopMinSec    int    `json:"hop_min_sec"`
-	HopMaxSec    int    `json:"hop_max_sec"`
-	KCPWindow    int    `json:"kcp_wnd"`       // KCP send/recv window in packets (0 = 1024)
-	DataShards   int    `json:"data_shards"`   // optional Reed-Solomon FEC data shards (0 = disabled)
-	ParityShards int    `json:"parity_shards"` // optional Reed-Solomon FEC parity shards (0 = disabled)
+	Listen       string                `json:"listen"`               // e.g. "127.0.0.1:18443" (h2c behind nginx) or ":443" (direct TLS)
+	H2C          bool                  `json:"h2c"`                  // true when behind nginx reverse proxy
+	CertFile     string                `json:"cert_file"`            // required if H2C == false
+	KeyFile      string                `json:"key_file"`             // required if H2C == false
+	PSK          string                `json:"psk"`                  // legacy single pre-shared secret token
+	Users        map[string]UserConfig `json:"users,omitempty"`      // multi-user map: name -> {token, max_sessions}
+	UsersFile    string                `json:"users_file,omitempty"` // optional external JSON file of users (hot-reloaded on SIGHUP)
+	UDPBindIP    string                `json:"udp_bind_ip"`          // e.g. "0.0.0.0" or "127.0.0.1"
+	UDPPortMin   int                   `json:"udp_port_min"`
+	UDPPortMax   int                   `json:"udp_port_max"`
+	HopMinSec    int                   `json:"hop_min_sec"`
+	HopMaxSec    int                   `json:"hop_max_sec"`
+	KCPWindow    int                   `json:"kcp_wnd"`       // KCP send/recv window in packets (0 = 1024)
+	DataShards   int                   `json:"data_shards"`   // optional Reed-Solomon FEC data shards (0 = disabled)
+	ParityShards int                   `json:"parity_shards"` // optional Reed-Solomon FEC parity shards (0 = disabled)
 }
 
 type udpFlow struct {
@@ -49,6 +58,8 @@ type udpFlow struct {
 
 type activeSession struct {
 	id              uint32
+	user            string
+	createdAt       time.Time
 	pt              uint8
 	epoch           uint32
 	hopConn         *proto.HopConn
@@ -152,10 +163,18 @@ func (s *activeSession) readUDPFlow(flowID uint32, fl *udpFlow) {
 }
 
 // Server implements the H2U control plane (HTTP/2), zero-handshake UDP data plane, and HTTP/2 fallback.
+type authEntry struct {
+	name        string
+	token       string
+	maxSessions int
+}
+
 type Server struct {
 	cfg      Config
 	mu       sync.Mutex
 	sessions map[uint32]*activeSession
+	authMu   sync.RWMutex
+	users    []authEntry
 	httpSrv  *http.Server
 }
 
@@ -171,18 +190,99 @@ func New(cfg Config) *Server {
 		cfg.UDPPortMax = cfg.UDPPortMin + 10000
 	}
 	if cfg.HopMinSec <= 0 {
-		cfg.HopMinSec = 600
+		cfg.HopMinSec = 1800
 	}
 	if cfg.HopMaxSec <= cfg.HopMinSec {
-		cfg.HopMaxSec = cfg.HopMinSec + 600
+		cfg.HopMaxSec = cfg.HopMinSec + 1800
 	}
 	if cfg.KCPWindow <= 0 {
 		cfg.KCPWindow = 1024
 	}
-	return &Server{
+	s := &Server{
 		cfg:      cfg,
 		sessions: make(map[uint32]*activeSession),
 	}
+	s.setUsersLocked(buildAuthList(cfg.PSK, cfg.Users, cfg.UsersFile))
+	return s
+}
+
+func buildAuthList(psk string, inline map[string]UserConfig, usersFile string) []authEntry {
+	merged := make(map[string]UserConfig, len(inline)+1)
+	for name, uc := range inline {
+		if uc.Token != "" {
+			merged[name] = uc
+		}
+	}
+	if usersFile != "" {
+		if data, err := os.ReadFile(usersFile); err == nil {
+			var fileUsers map[string]UserConfig
+			if err := json.Unmarshal(data, &fileUsers); err == nil {
+				for name, uc := range fileUsers {
+					if uc.Token != "" {
+						merged[name] = uc
+					}
+				}
+			}
+		}
+	}
+	if psk != "" {
+		if _, exists := merged["default"]; !exists {
+			merged["default"] = UserConfig{Token: psk}
+		}
+	}
+	out := make([]authEntry, 0, len(merged))
+	for name, uc := range merged {
+		out = append(out, authEntry{name: name, token: uc.Token, maxSessions: uc.MaxSessions})
+	}
+	return out
+}
+
+func (s *Server) setUsersLocked(list []authEntry) {
+	s.authMu.Lock()
+	s.users = list
+	s.authMu.Unlock()
+}
+
+// ReloadUsers reloads user tokens from UsersFile (or configPath) on SIGHUP and closes sessions
+// belonging to removed/revoked users without interrupting active valid sessions.
+func (s *Server) ReloadUsers(configPath string) error {
+	psk := s.cfg.PSK
+	inline := s.cfg.Users
+	usersFile := s.cfg.UsersFile
+	if configPath != "" {
+		data, err := os.ReadFile(configPath)
+		if err != nil {
+			return err
+		}
+		var newCfg Config
+		if err := json.Unmarshal(data, &newCfg); err != nil {
+			return err
+		}
+		psk = newCfg.PSK
+		inline = newCfg.Users
+		usersFile = newCfg.UsersFile
+	}
+	newList := buildAuthList(psk, inline, usersFile)
+	s.setUsersLocked(newList)
+
+	validNames := make(map[string]struct{}, len(newList))
+	for _, u := range newList {
+		validNames[u.name] = struct{}{}
+	}
+	var toClose []*activeSession
+	s.mu.Lock()
+	for id, sess := range s.sessions {
+		if _, ok := validNames[sess.user]; !ok {
+			toClose = append(toClose, sess)
+			delete(s.sessions, id)
+		}
+	}
+	s.mu.Unlock()
+	for _, sess := range toClose {
+		sess.close()
+	}
+	log.Printf("[server] reloaded users (%d active tokens, %d revoked sessions closed)", len(newList), len(toClose))
+	return nil
 }
 
 // Run starts the HTTP/2 server and blocks until error.
@@ -239,12 +339,28 @@ func (s *Server) Close() error {
 	return nil
 }
 
-func (s *Server) checkAuth(r *http.Request) bool {
+func (s *Server) authenticate(r *http.Request) (authEntry, bool) {
 	tok := r.Header.Get(proto.HeaderAuth)
-	if len(tok) == 0 || len(s.cfg.PSK) == 0 {
-		return false
+	if len(tok) == 0 {
+		return authEntry{}, false
 	}
-	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.PSK)) == 1
+	s.authMu.RLock()
+	users := s.users
+	s.authMu.RUnlock()
+	var matched authEntry
+	ok := false
+	for _, u := range users {
+		if subtle.ConstantTimeCompare([]byte(tok), []byte(u.token)) == 1 {
+			matched = u
+			ok = true
+		}
+	}
+	return matched, ok
+}
+
+func (s *Server) checkAuth(r *http.Request) bool {
+	_, ok := s.authenticate(r)
+	return ok
 }
 
 func (s *Server) allocateUDP() (*net.UDPConn, int, error) {
@@ -277,7 +393,8 @@ func randBytes(n int) []byte {
 }
 
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || !s.checkAuth(r) {
+	user, ok := s.authenticate(r)
+	if r.Method != http.MethodPost || !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -315,6 +432,8 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 
 	sess := &activeSession{
 		id:          sid,
+		user:        user.name,
+		createdAt:   time.Now(),
 		pt:          pt,
 		epoch:       epoch,
 		hopConn:     hopConn,
@@ -325,9 +444,30 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		s.handleInBandControl(sess, ft, payload)
 	})
 
+	var evicted *activeSession
 	s.mu.Lock()
+	if user.maxSessions > 0 {
+		var count int
+		var oldest *activeSession
+		for _, existing := range s.sessions {
+			if existing.user == user.name {
+				count++
+				if oldest == nil || existing.createdAt.Before(oldest.createdAt) {
+					oldest = existing
+				}
+			}
+		}
+		if count >= user.maxSessions && oldest != nil {
+			evicted = oldest
+			delete(s.sessions, oldest.id)
+		}
+	}
 	s.sessions[sid] = sess
 	s.mu.Unlock()
+	if evicted != nil {
+		evicted.close()
+		log.Printf("[server] session %08x [%s] evicted (max_sessions=%d)", evicted.id, user.name, user.maxSessions)
+	}
 
 	go s.serveKCPSession(sess)
 
@@ -340,7 +480,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		HopMinSec:   s.cfg.HopMinSec,
 		HopMaxSec:   s.cfg.HopMaxSec,
 	}
-	log.Printf("[server] session %08x created: udp=:%d pt=0x%02x", sid, udpPort, pt)
+	log.Printf("[server] session %08x [%s] created: udp=:%d pt=0x%02x", sid, user.name, udpPort, pt)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
