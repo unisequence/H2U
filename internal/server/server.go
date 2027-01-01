@@ -1,0 +1,590 @@
+package server
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/unisequence/h2u/internal/proto"
+	"github.com/unisequence/h2u/internal/socks5"
+	"github.com/xtaci/kcp-go/v5"
+	"github.com/xtaci/smux"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
+)
+
+// Config holds H2U server configuration.
+type Config struct {
+	Listen       string `json:"listen"`        // e.g. "127.0.0.1:18443" (h2c behind nginx) or ":443" (direct TLS)
+	H2C          bool   `json:"h2c"`           // true when behind nginx reverse proxy
+	CertFile     string `json:"cert_file"`     // required if H2C == false
+	KeyFile      string `json:"key_file"`      // required if H2C == false
+	PSK          string `json:"psk"`           // pre-shared secret token
+	UDPBindIP    string `json:"udp_bind_ip"`   // e.g. "0.0.0.0" or "127.0.0.1"
+	UDPPortMin   int    `json:"udp_port_min"`
+	UDPPortMax   int    `json:"udp_port_max"`
+	HopMinSec    int    `json:"hop_min_sec"`
+	HopMaxSec    int    `json:"hop_max_sec"`
+	KCPWindow    int    `json:"kcp_wnd"`       // KCP send/recv window in packets (0 = 2048)
+	DataShards   int    `json:"data_shards"`   // optional Reed-Solomon FEC data shards (0 = disabled)
+	ParityShards int    `json:"parity_shards"` // optional Reed-Solomon FEC parity shards (0 = disabled)
+}
+
+type udpFlow struct {
+	conn     *net.UDPConn
+	lastUsed time.Time
+}
+
+type activeSession struct {
+	id          uint32
+	pt          uint8
+	epoch       uint32
+	hopConn     *proto.HopConn
+	kcpListener *kcp.Listener
+	smuxSess    *smux.Session
+	mu          sync.Mutex
+	udpFlows    map[uint32]*udpFlow
+	closed      bool
+}
+
+func (s *activeSession) close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	flows := s.udpFlows
+	s.udpFlows = nil
+	s.mu.Unlock()
+
+	for _, f := range flows {
+		_ = f.conn.Close()
+	}
+	if s.smuxSess != nil {
+		_ = s.smuxSess.Close()
+	}
+	if s.kcpListener != nil {
+		_ = s.kcpListener.Close()
+	}
+	if s.hopConn != nil {
+		_ = s.hopConn.Close()
+	}
+}
+
+// handleUDPDatagram relays an incoming FrameUDP datagram to its real UDP destination
+// and pipes replies back to the client via HopConn (bypassing KCP for zero latency).
+func (s *activeSession) handleUDPDatagram(payload []byte) {
+	flowID, host, port, data, err := proto.DecodeUDPFrame(payload)
+	if err != nil {
+		return
+	}
+	dstAddr, err := net.ResolveUDPAddr("udp", socks5.FormatHostPort(host, port))
+	if err != nil {
+		return
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if s.udpFlows == nil {
+		s.udpFlows = make(map[uint32]*udpFlow)
+	}
+	fl, ok := s.udpFlows[flowID]
+	if !ok {
+		c, err := net.ListenUDP("udp", nil)
+		if err != nil {
+			s.mu.Unlock()
+			return
+		}
+		fl = &udpFlow{conn: c, lastUsed: time.Now()}
+		s.udpFlows[flowID] = fl
+		go s.readUDPFlow(flowID, fl)
+	} else {
+		fl.lastUsed = time.Now()
+	}
+	s.mu.Unlock()
+
+	_, _ = fl.conn.WriteToUDP(data, dstAddr)
+}
+
+func (s *activeSession) readUDPFlow(flowID uint32, fl *udpFlow) {
+	defer func() {
+		_ = fl.conn.Close()
+		s.mu.Lock()
+		if s.udpFlows != nil && s.udpFlows[flowID] == fl {
+			delete(s.udpFlows, flowID)
+		}
+		s.mu.Unlock()
+	}()
+
+	buf := make([]byte, 2048)
+	for {
+		_ = fl.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		n, src, err := fl.conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		frame, err := proto.EncodeUDPFrame(make([]byte, 0, 64+n), flowID, src.IP.String(), uint16(src.Port), buf[:n])
+		if err != nil {
+			continue
+		}
+		if err := s.hopConn.SendFrame(proto.FrameUDP, frame); err != nil {
+			return
+		}
+	}
+}
+
+// Server implements the H2U control plane (HTTP/2), zero-handshake UDP data plane, and HTTP/2 fallback.
+type Server struct {
+	cfg      Config
+	mu       sync.Mutex
+	sessions map[uint32]*activeSession
+	httpSrv  *http.Server
+}
+
+// New creates a new H2U Server.
+func New(cfg Config) *Server {
+	if cfg.UDPBindIP == "" {
+		cfg.UDPBindIP = "0.0.0.0"
+	}
+	if cfg.UDPPortMin <= 0 {
+		cfg.UDPPortMin = 30000
+	}
+	if cfg.UDPPortMax <= cfg.UDPPortMin {
+		cfg.UDPPortMax = cfg.UDPPortMin + 10000
+	}
+	if cfg.HopMinSec <= 0 {
+		cfg.HopMinSec = 600
+	}
+	if cfg.HopMaxSec <= cfg.HopMinSec {
+		cfg.HopMaxSec = cfg.HopMinSec + 600
+	}
+	if cfg.KCPWindow <= 0 {
+		cfg.KCPWindow = 2048
+	}
+	return &Server{
+		cfg:      cfg,
+		sessions: make(map[uint32]*activeSession),
+	}
+}
+
+// Run starts the HTTP/2 server and blocks until error.
+func (s *Server) Run() error {
+	mux := http.NewServeMux()
+	mux.HandleFunc(proto.PathSession, s.handleSession)
+	mux.HandleFunc(proto.PathHop, s.handleHop)
+	mux.HandleFunc(proto.PathClose, s.handleClose)
+	mux.HandleFunc(proto.PathStream, s.handleFallbackStream)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+
+	h2s := &http2.Server{
+		MaxConcurrentStreams: 256,
+		IdleTimeout:          5 * time.Minute,
+	}
+
+	if s.cfg.H2C {
+		s.httpSrv = &http.Server{
+			Addr:    s.cfg.Listen,
+			Handler: h2c.NewHandler(mux, h2s),
+		}
+		log.Printf("[server] listening (h2c) on %s, UDP pool %s:%d-%d, kcp_wnd=%d", s.cfg.Listen, s.cfg.UDPBindIP, s.cfg.UDPPortMin, s.cfg.UDPPortMax, s.cfg.KCPWindow)
+		return s.httpSrv.ListenAndServe()
+	}
+
+	s.httpSrv = &http.Server{
+		Addr:    s.cfg.Listen,
+		Handler: mux,
+		TLSConfig: &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			NextProtos: []string{"h2", "http/1.1"},
+		},
+	}
+	if err := http2.ConfigureServer(s.httpSrv, h2s); err != nil {
+		return err
+	}
+	log.Printf("[server] listening (TLS 1.3 + h2) on %s, UDP pool %s:%d-%d, kcp_wnd=%d", s.cfg.Listen, s.cfg.UDPBindIP, s.cfg.UDPPortMin, s.cfg.UDPPortMax, s.cfg.KCPWindow)
+	return s.httpSrv.ListenAndServeTLS(s.cfg.CertFile, s.cfg.KeyFile)
+}
+
+// Close shuts down the HTTP server and all active sessions.
+func (s *Server) Close() error {
+	s.mu.Lock()
+	for id, sess := range s.sessions {
+		sess.close()
+		delete(s.sessions, id)
+	}
+	s.mu.Unlock()
+	if s.httpSrv != nil {
+		return s.httpSrv.Close()
+	}
+	return nil
+}
+
+func (s *Server) checkAuth(r *http.Request) bool {
+	tok := r.Header.Get(proto.HeaderAuth)
+	if len(tok) == 0 || len(s.cfg.PSK) == 0 {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.PSK)) == 1
+}
+
+func (s *Server) allocateUDP() (*net.UDPConn, int, error) {
+	span := s.cfg.UDPPortMax - s.cfg.UDPPortMin + 1
+	for i := 0; i < 64; i++ {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(span)))
+		if err != nil {
+			return nil, 0, err
+		}
+		port := s.cfg.UDPPortMin + int(n.Int64())
+		addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", s.cfg.UDPBindIP, port))
+		if err != nil {
+			continue
+		}
+		conn, err := net.ListenUDP("udp", addr)
+		if err != nil {
+			continue
+		}
+		_ = conn.SetReadBuffer(8 * 1024 * 1024)
+		_ = conn.SetWriteBuffer(8 * 1024 * 1024)
+		return conn, port, nil
+	}
+	return nil, 0, fmt.Errorf("failed to allocate free UDP port in %d-%d", s.cfg.UDPPortMin, s.cfg.UDPPortMax)
+}
+
+func randBytes(n int) []byte {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return b
+}
+
+func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || !s.checkAuth(r) {
+		http.NotFound(w, r)
+		return
+	}
+	var req proto.SessionRequest
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+
+	udpConn, udpPort, err := s.allocateUDP()
+	if err != nil {
+		http.Error(w, "udp alloc failed", http.StatusServiceUnavailable)
+		return
+	}
+
+	sid := binary.BigEndian.Uint32(randBytes(4))
+	if sid == 0 {
+		sid = 1
+	}
+	pt := uint8(0x60 + (randBytes(1)[0] & 0x1f))
+	key := randBytes(32)
+	epoch := uint32(1)
+
+	codec, err := proto.NewCodec(sid, epoch, pt, key)
+	if err != nil {
+		_ = udpConn.Close()
+		http.Error(w, "codec error", http.StatusInternalServerError)
+		return
+	}
+
+	hopConn := proto.NewHopConn(sid, true, udpConn, codec, nil)
+	kcpLn, err := kcp.ServeConn(nil, s.cfg.DataShards, s.cfg.ParityShards, hopConn)
+	if err != nil {
+		_ = hopConn.Close()
+		http.Error(w, "kcp serve error", http.StatusInternalServerError)
+		return
+	}
+
+	sess := &activeSession{
+		id:          sid,
+		pt:          pt,
+		epoch:       epoch,
+		hopConn:     hopConn,
+		kcpListener: kcpLn,
+	}
+	hopConn.SetUDPHandler(sess.handleUDPDatagram)
+
+	s.mu.Lock()
+	s.sessions[sid] = sess
+	s.mu.Unlock()
+
+	go s.serveKCPSession(sess)
+
+	resp := proto.SessionResponse{
+		SessionID:   sid,
+		KeyB64:      base64.StdEncoding.EncodeToString(key),
+		PayloadType: pt,
+		UDPPort:     udpPort,
+		Epoch:       epoch,
+		HopMinSec:   s.cfg.HopMinSec,
+		HopMaxSec:   s.cfg.HopMaxSec,
+	}
+	log.Printf("[server] session %08x created: udp=:%d pt=0x%02x", sid, udpPort, pt)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) handleHop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || !s.checkAuth(r) {
+		http.NotFound(w, r)
+		return
+	}
+	var req proto.HopRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	s.mu.Lock()
+	sess, ok := s.sessions[req.SessionID]
+	s.mu.Unlock()
+	if !ok {
+		http.Error(w, "session not found", http.StatusGone)
+		return
+	}
+
+	udpConn, udpPort, err := s.allocateUDP()
+	if err != nil {
+		http.Error(w, "udp alloc failed", http.StatusServiceUnavailable)
+		return
+	}
+
+	sess.mu.Lock()
+	if sess.closed {
+		sess.mu.Unlock()
+		_ = udpConn.Close()
+		http.Error(w, "session closed", http.StatusGone)
+		return
+	}
+	sess.epoch++
+	newEpoch := sess.epoch
+	sess.mu.Unlock()
+
+	newSSRC := binary.BigEndian.Uint32(randBytes(4))
+	if newSSRC == 0 {
+		newSSRC = 1
+	}
+	newPT := uint8(0x60 + (randBytes(1)[0] & 0x1f))
+	newKey := randBytes(32)
+	newCodec, err := proto.NewCodec(newSSRC, newEpoch, newPT, newKey)
+	if err != nil {
+		_ = udpConn.Close()
+		http.Error(w, "codec error", http.StatusInternalServerError)
+		return
+	}
+
+	grace := proto.HopGracePeriod
+	sess.hopConn.PrepareHopServer(udpConn, newCodec, grace)
+
+	log.Printf("[server] session %08x hop -> epoch=%d udp=:%d ssrc=%08x pt=0x%02x (grace=%s)", sess.id, newEpoch, udpPort, newSSRC, newPT, grace)
+	resp := proto.HopResponse{
+		SessionID:   sess.id,
+		WireSSRC:    newSSRC,
+		PayloadType: newPT,
+		KeyB64:      base64.StdEncoding.EncodeToString(newKey),
+		UDPPort:     udpPort,
+		Epoch:       newEpoch,
+		GraceSec:    int(grace.Seconds()),
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) handleClose(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || !s.checkAuth(r) {
+		http.NotFound(w, r)
+		return
+	}
+	var req proto.CloseRequest
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+
+	s.mu.Lock()
+	sess, ok := s.sessions[req.SessionID]
+	if ok {
+		delete(s.sessions, req.SessionID)
+	}
+	s.mu.Unlock()
+
+	if ok {
+		sess.close()
+		log.Printf("[server] session %08x closed by client", req.SessionID)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) serveKCPSession(sess *activeSession) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.sessions, sess.id)
+		s.mu.Unlock()
+		sess.close()
+		log.Printf("[server] session %08x terminated", sess.id)
+	}()
+
+	kcpConn, err := sess.kcpListener.AcceptKCP()
+	if err != nil {
+		return
+	}
+	proto.TuneKCP(kcpConn, s.cfg.KCPWindow)
+
+	smuxSess, err := smux.Server(kcpConn, proto.SmuxConfig())
+	if err != nil {
+		_ = kcpConn.Close()
+		return
+	}
+	sess.mu.Lock()
+	sess.smuxSess = smuxSess
+	sess.mu.Unlock()
+
+	log.Printf("[server] session %08x KCP+smux established", sess.id)
+	s.serveSmux(smuxSess, fmt.Sprintf("udp:%08x", sess.id))
+}
+
+func (s *Server) handleFallbackStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || !s.checkAuth(r) {
+		http.NotFound(w, r)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	conn := proto.NewH2StreamConn(r.Body, w, flusher, nil)
+	smuxSess, err := smux.Server(conn, proto.SmuxConfig())
+	if err != nil {
+		log.Printf("[server] h2 fallback smux error: %v", err)
+		return
+	}
+	defer smuxSess.Close()
+
+	log.Printf("[server] h2 fallback stream established from %s", r.RemoteAddr)
+	s.serveSmux(smuxSess, "h2-fallback")
+	log.Printf("[server] h2 fallback stream closed (%s)", r.RemoteAddr)
+}
+
+func (s *Server) serveSmux(sess *smux.Session, tag string) {
+	for {
+		stream, err := sess.AcceptStream()
+		if err != nil {
+			return
+		}
+		go s.handleProxyStream(stream, tag)
+	}
+}
+
+func (s *Server) handleProxyStream(stream *smux.Stream, tag string) {
+	defer stream.Close()
+
+	var kind [1]byte
+	if _, err := io.ReadFull(stream, kind[:]); err != nil {
+		return
+	}
+
+	switch kind[0] {
+	case proto.StreamKindTCP:
+		host, port, err := proto.ReadAddr(stream)
+		if err != nil {
+			return
+		}
+		target := socks5.FormatHostPort(host, port)
+		dst, err := net.DialTimeout("tcp", target, 10*time.Second)
+		if err != nil {
+			_, _ = stream.Write([]byte{0x01})
+			return
+		}
+		defer dst.Close()
+
+		if _, err := stream.Write([]byte{0x00}); err != nil {
+			return
+		}
+		socks5.Relay(stream, dst)
+
+	case proto.StreamKindUDP:
+		// Length-prefixed UDP relay over HTTP/2 fallback stream: [uint16 len][ATYP+ADDR+PORT+data]
+		s.handleStreamUDP(stream)
+	}
+}
+
+func (s *Server) handleStreamUDP(stream *smux.Stream) {
+	udpConn, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		return
+	}
+	defer udpConn.Close()
+
+	var wmu sync.Mutex
+	done := make(chan struct{})
+	defer close(done)
+
+	// Remote UDP -> smux stream
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			_ = udpConn.SetReadDeadline(time.Now().Add(60 * time.Second))
+			n, src, err := udpConn.ReadFromUDP(buf)
+			if err != nil {
+				_ = stream.Close()
+				return
+			}
+			pkt, err := proto.EncodeAddr(make([]byte, 2, 64+n), src.IP.String(), uint16(src.Port))
+			if err != nil {
+				continue
+			}
+			pkt = append(pkt, buf[:n]...)
+			binary.BigEndian.PutUint16(pkt[0:2], uint16(len(pkt)-2))
+			wmu.Lock()
+			_, werr := stream.Write(pkt)
+			wmu.Unlock()
+			if werr != nil {
+				return
+			}
+		}
+	}()
+
+	// smux stream -> Remote UDP
+	var lenBuf [2]byte
+	for {
+		if _, err := io.ReadFull(stream, lenBuf[:]); err != nil {
+			return
+		}
+		l := int(binary.BigEndian.Uint16(lenBuf[:]))
+		if l == 0 || l > 4096 {
+			return
+		}
+		pkt := make([]byte, l)
+		if _, err := io.ReadFull(stream, pkt); err != nil {
+			return
+		}
+		host, port, n, err := proto.DecodeAddr(pkt)
+		if err != nil {
+			continue
+		}
+		dstAddr, err := net.ResolveUDPAddr("udp", socks5.FormatHostPort(host, port))
+		if err != nil {
+			continue
+		}
+		_, _ = udpConn.WriteToUDP(pkt[n:], dstAddr)
+	}
+}

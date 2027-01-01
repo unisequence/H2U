@@ -1,0 +1,7 @@
+bin/
+client-*.json
+server-*.json
+*.key
+*.pem
+*.crt
+*.log

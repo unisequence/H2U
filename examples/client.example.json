@@ -1,0 +1,12 @@
+{
+  "server_url": "https://example.com",
+  "server_udp_ip": "203.0.113.10",
+  "fingerprint": "auto",
+  "psk": "CHANGE_ME_32BYTE_SECRET",
+  "listen": "127.0.0.1:10808",
+  "hop_min_sec": 600,
+  "hop_max_sec": 1200,
+  "kcp_wnd": 2048,
+  "data_shards": 0,
+  "parity_shards": 0
+}
