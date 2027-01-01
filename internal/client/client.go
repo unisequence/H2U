@@ -58,8 +58,9 @@ type Client struct {
 	httpClient *http.Client
 	serverHost string
 
-	mu         sync.RWMutex
-	mode       string // "udp" or "h2"
+	mu          sync.RWMutex
+	reconnectMu sync.Mutex
+	mode        string // "udp" or "h2"
 	sessionID  uint32
 	epoch      uint32
 	pt         uint8
@@ -569,8 +570,33 @@ func (c *Client) postClose(sid uint32) error {
 	return nil
 }
 
+// reconnectIfSame serializes transport reconnects (prevents thundering herd across concurrent SOCKS5 dials).
+// If another goroutine already replaced failedSess, it returns nil immediately without reconnecting again.
+func (c *Client) reconnectIfSame(failedSess *smux.Session) error {
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
+
+	c.mu.RLock()
+	cur := c.smuxSess
+	c.mu.RUnlock()
+	if cur != nil && cur != failedSess && !cur.IsClosed() {
+		return nil
+	}
+
+	c.mu.Lock()
+	if c.cancelLoop != nil {
+		c.cancelLoop()
+		c.cancelLoop = nil
+	}
+	c.mu.Unlock()
+	if failedSess != nil {
+		_ = failedSess.Close()
+	}
+	return c.connect()
+}
+
 // DialTarget opens a proxied TCP stream to host:port over the active transport (UDP-KCP or HTTP/2 fallback).
-// If the active session stalls (e.g. server restarted or UDP blocked mid-flight), it reconnects once automatically.
+// Only reconnects the transport when the underlying smux session is actually broken, never on single-target timeouts.
 func (c *Client) DialTarget(host string, port uint16) (net.Conn, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		sess, err := c.activeSmux()
@@ -582,16 +608,21 @@ func (c *Client) DialTarget(host string, port uint16) (net.Conn, error) {
 		if err == nil {
 			return stream, nil
 		}
+		// If remote server explicitly replied "dial failed" (0x01), the tunnel itself is healthy.
+		if errors.Is(err, errRemoteDialFailed) {
+			return nil, err
+		}
 		if attempt == 0 {
-			log.Printf("[client] stream open failed (%v), reconnecting transport...", err)
-			c.mu.Lock()
-			if c.cancelLoop != nil {
-				c.cancelLoop()
-				c.cancelLoop = nil
+			// Reconnect transport only if smux itself is dead or stalled on a dead session.
+			if sess.IsClosed() || isNetTimeout(err) {
+				log.Printf("[client] transport error (%v), reconnecting...", err)
+				if rerr := c.reconnectIfSame(sess); rerr != nil {
+					return nil, rerr
+				}
+				continue
 			}
-			c.mu.Unlock()
-			_ = sess.Close()
-			if rerr := c.connect(); rerr != nil {
+			// Another goroutine may have just closed sess during a reconnect; retry on new session.
+			if rerr := c.reconnectIfSame(sess); rerr != nil {
 				return nil, rerr
 			}
 			continue
@@ -601,12 +632,21 @@ func (c *Client) DialTarget(host string, port uint16) (net.Conn, error) {
 	return nil, errors.New("h2u: dial failed")
 }
 
+var errRemoteDialFailed = errors.New("remote dial failed")
+
+func isNetTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 func (c *Client) dialOnSmux(sess *smux.Session, host string, port uint16) (net.Conn, error) {
 	stream, err := sess.OpenStream()
 	if err != nil {
 		return nil, err
 	}
-	_ = stream.SetDeadline(time.Now().Add(4 * time.Second))
+	// Must be > server's 6s net.DialTimeout so a slow/dead remote target returns 0x01
+	// instead of falsely looking like a dead tunnel.
+	_ = stream.SetDeadline(time.Now().Add(9 * time.Second))
 	if _, err := stream.Write([]byte{proto.StreamKindTCP}); err != nil {
 		_ = stream.Close()
 		return nil, err
@@ -623,7 +663,7 @@ func (c *Client) dialOnSmux(sess *smux.Session, host string, port uint16) (net.C
 	_ = stream.SetDeadline(time.Time{})
 	if status[0] != 0x00 {
 		_ = stream.Close()
-		return nil, fmt.Errorf("remote dial failed for %s:%d", host, port)
+		return nil, fmt.Errorf("%w for %s:%d", errRemoteDialFailed, host, port)
 	}
 	return stream, nil
 }

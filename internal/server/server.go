@@ -509,7 +509,7 @@ func (s *Server) handleProxyStream(stream *smux.Stream, tag string) {
 			return
 		}
 		target := socks5.FormatHostPort(host, port)
-		dst, err := net.DialTimeout("tcp", target, 10*time.Second)
+		dst, err := net.DialTimeout("tcp", target, 6*time.Second)
 		if err != nil {
 			_, _ = stream.Write([]byte{0x01})
 			return
