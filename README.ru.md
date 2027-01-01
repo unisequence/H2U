@@ -15,16 +15,16 @@ H2U (*HTTP/2-to-UDP*, кодовое имя *Uranium Hydride*) — экспер�
   │     ├── POST /h2u/v1/hop       -> резервный хоп по HTTP/2, если in-band не ответил
   │     └── POST /h2u/v1/stream    -> full-duplex HTTP/2-фолбек при отсутствии UDP
   └── UDP (динамический пул портов сервера, RFC 5764/5761 mux)
-        ├── RFC 5389 STUN Binding  -> аутентифицированная проба порта (MESSAGE-INTEGRITY + XOR-MAPPED-ADDRESS)
-        ├── RFC 5761 SRTCP SR/RR   -> периодические отчёты/keepalive (PT 200/201, тот же SSRC)
-        └── 12-байтный RTP v2 заголовок (90 kHz ts, 16-бит seq + ROC) + ChaCha20-Poly1305
+        ├── RFC 5389/5245 ICE STUN -> аутентифицированная проба порта (USERNAME, PRIORITY, MESSAGE-INTEGRITY, FINGERPRINT)
+        ├── RFC 5761/3711 SRTCP    -> независимые асимметричные отчёты (40Б RR / 64Б SR, RC=1, тот же SSRC)
+        └── 12-байтный RTP v2 заголовок (90 kHz 30fps ts, M-бит, 16-бит seq + ROC) + ChaCha20-Poly1305
               ├── KCP + smux       -> TCP-потоки
               ├── сырой FrameUDP   -> UDP-датаграммы (в обход KCP)
               └── in-band control  -> бесшовная смена порта/ключа и закрытие сессии
 ```
 
 Основные особенности:
-- **UDP-трафик в формате SDES-SRTP / WebRTC.** Ключи `ChaCha20-Poly1305`, динамический RTP Payload Type (`0x60..0x7f`), SSRC и стартовый UDP-порт выдаются один раз внутри TLS 1.3. Каждый UDP-порт начинается с валидного RFC 5389 STUN Binding Request/Response (с HMAC-SHA1 `MESSAGE-INTEGRITY`), раз в 3–6 с по тому же порту идут SRTCP Sender/Receiver Reports (`PT=200/201`), а RTP-заголовок использует реальный 90 kHz таймстемп и 16-битный `seq` с Rollover Counter по RFC 3711.
+- **UDP-трафик в формате SDES-SRTP / WebRTC.** Ключи `ChaCha20-Poly1305`, динамический RTP Payload Type (`0x60..0x7f`), SSRC и стартовый UDP-порт выдаются один раз внутри TLS 1.3. Каждый UDP-порт начинается с WebRTC ICE STUN Binding Request/Response (`USERNAME`, `PRIORITY`, `ICE-CONTROLLING`, HMAC-SHA1 `MESSAGE-INTEGRITY`, CRC-32 `FINGERPRINT`), по тому же порту на независимых таймерах ходят асимметричные SRTCP-отчёты (`64Б SR` / `40Б RR`, `RC=1`, индекс SRTCP в конце перед тегом), а RTP-заголовок использует 90 kHz клок с квантованием по 30fps кадрам, `M`-бит и 16-битный `seq` с Rollover Counter по RFC 3711.
 - **In-band port hopping (make-before-break).** По расписанию (по умолчанию раз в 10–20 минут с джиттером) новый порт, ключ, SSRC и PT согласуются прямо внутри активного UDP-потока — `:443` во время жизни сессии вообще не трогается. Старый сокет живёт ещё 6 секунд, пока клиент проходит STUN Binding на новом порту, поэтому активные TCP-соединения не рвутся.
 - **Защита от активного пробинга.** Неавторизованные HTTP-запросы получают `404 Not Found`. Невалидные STUN/RTCP/RTP и повторные UDP-пакеты (окно анти-реплея на 2048 пакетов) отбрасываются молча.
 - **uTLS без Chrome.** Режим `"fingerprint": "auto"` по умолчанию стартует с Firefox uTLS и переключается по цепочке `firefox -> safari -> ios -> native` (компактный `X25519` без PQ-фрагментации) только при сбое хендшейка.

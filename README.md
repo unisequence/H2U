@@ -15,16 +15,16 @@ client (SOCKS5 :10808)
   │     ├── POST /h2u/v1/hop       -> fallback hop endpoint if in-band UDP hop times out
   │     └── POST /h2u/v1/stream    -> full-duplex HTTP/2 fallback when UDP is unavailable
   └── UDP (dynamic server port pool, RFC 5764/5761 mux)
-        ├── RFC 5389 STUN Binding  -> authenticated port probe (MESSAGE-INTEGRITY + XOR-MAPPED-ADDRESS)
-        ├── RFC 5761 SRTCP SR/RR   -> periodic keepalive / reports (PT 200/201, same SSRC)
-        └── 12B RTP v2 header (90 kHz ts, 16-bit seq + ROC) + ChaCha20-Poly1305
+        ├── RFC 5389/5245 ICE STUN -> authenticated port probe (USERNAME, PRIORITY, MESSAGE-INTEGRITY, FINGERPRINT)
+        ├── RFC 5761/3711 SRTCP    -> independent asymmetric reports (40B RR / 64B SR, RC=1, same SSRC)
+        └── 12B RTP v2 header (90 kHz 30fps ts, M-bit, 16-bit seq + ROC) + ChaCha20-Poly1305
               ├── KCP + smux       -> TCP streams
               ├── raw FrameUDP     -> UDP datagrams (bypasses KCP)
               └── in-band control  -> make-before-break port/key hops & session close
 ```
 
 Key design details:
-- **SDES-SRTP / WebRTC-like UDP wire format.** Session keys, dynamic RTP payload type (`0x60..0x7f`), SSRC, and UDP port are negotiated once inside TLS 1.3. Each UDP port starts with a valid RFC 5389 STUN Binding Request/Response (authenticated with HMAC-SHA1 `MESSAGE-INTEGRITY`), carries periodic SRTCP Sender/Receiver Reports (`PT=200/201`) on the same port, and uses a real 90 kHz RTP clock with RFC 3711 16-bit sequence rollover (`ROC`).
+- **SDES-SRTP / WebRTC-like UDP wire format.** Session keys, dynamic RTP payload type (`0x60..0x7f`), SSRC, and UDP port are negotiated once inside TLS 1.3. Each UDP port starts with a WebRTC ICE STUN Binding Request/Response (`USERNAME`, `PRIORITY`, `ICE-CONTROLLING`, HMAC-SHA1 `MESSAGE-INTEGRITY`, CRC-32 `FINGERPRINT`), carries independent asymmetric SRTCP Sender/Receiver Reports (`64B SR` / `40B RR`, `RC=1`, trailing SRTCP index) on the same port, and uses a 30fps-quantized 90 kHz RTP clock with Marker bit and RFC 3711 16-bit sequence rollover (`ROC`).
 - **In-band make-before-break port hopping.** On schedule (default 10–20 min with jitter), the client negotiates a new UDP port, key, SSRC, and payload type directly inside the active UDP stream—so `:443` stays completely silent during the session. The old slot remains alive for a 6-second grace window while the client completes STUN Binding on the new port, keeping active TCP streams intact.
 - **Anti-probing & replay protection.** Unauthenticated HTTP requests return `404 Not Found`. Unauthenticated STUN/RTCP/RTP or replayed UDP packets (2048-packet sliding window) are dropped silently.
 - **Non-Chrome uTLS.** Default `"fingerprint": "auto"` uses Firefox uTLS and falls back through `firefox -> safari -> ios -> native` (compact classical `X25519` ClientHello without PQ fragmentation) only if a handshake fails.
