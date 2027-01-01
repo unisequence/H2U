@@ -37,11 +37,17 @@ func (a VirtualAddr) Network() string { return "h2u" }
 func (a VirtualAddr) String() string  { return "h2u-peer" }
 
 type udpSlot struct {
-	conn  *net.UDPConn
-	codec *Codec
-	peer  *net.UDPAddr // for client: fixed server UDP addr; for server: learned from peer
-	seq   atomic.Uint64
-	done  chan struct{}
+	conn    *net.UDPConn
+	codec   *Codec
+	peer    *net.UDPAddr // for client: fixed server UDP addr; for server: learned from peer
+	seq     atomic.Uint64
+	rtcpSeq atomic.Uint64
+	done    chan struct{}
+}
+
+type probeWaiter struct {
+	txID [12]byte
+	ch   chan struct{}
 }
 
 type kcpPacket struct {
@@ -59,6 +65,7 @@ type HopConn struct {
 	mu       sync.RWMutex
 	active   *udpSlot
 	previous *udpSlot
+	pending  *udpSlot // server-side candidate slot awaiting first authenticated client STUN/RTP packet
 	closed   bool
 
 	// kcpRx feeds FrameKCP payloads to kcp-go's ReadFrom loop.
@@ -67,9 +74,12 @@ type HopConn struct {
 	// Optional callback for FrameUDP (raw UDP datagram proxying).
 	onUDP func(payload []byte)
 
-	// Optional channel notified when a FrameHopProbe arrives for a given epoch.
+	// Optional callback for in-band control frames (FrameHopReq, FrameHopResp, FrameClose).
+	onControl func(frameType uint8, payload []byte)
+
+	// Optional channel notified when a STUN Binding Response (or FrameHopProbe) arrives for a given epoch.
 	probeMu sync.Mutex
-	probes  map[uint32]chan struct{}
+	probes  map[uint32]*probeWaiter
 
 	readDeadline atomic.Value // time.Time
 	lastRxUnix   atomic.Int64
@@ -92,7 +102,7 @@ func NewHopConn(sessionID uint32, isServer bool, conn *net.UDPConn, codec *Codec
 		outDir:    outDir,
 		inDir:     inDir,
 		kcpRx:     make(chan kcpPacket, 512),
-		probes:    make(map[uint32]chan struct{}),
+		probes:    make(map[uint32]*probeWaiter),
 		closeCh:   make(chan struct{}),
 	}
 	h.readDeadline.Store(time.Time{})
@@ -112,6 +122,45 @@ func (h *HopConn) SetUDPHandler(fn func(payload []byte)) {
 	h.mu.Lock()
 	h.onUDP = fn
 	h.mu.Unlock()
+}
+
+// SetControlHandler registers a callback for in-band control frames (FrameHopReq, FrameHopResp, FrameClose).
+func (h *HopConn) SetControlHandler(fn func(frameType uint8, payload []byte)) {
+	h.mu.Lock()
+	h.onControl = fn
+	h.mu.Unlock()
+}
+
+// SendRTCP sends a valid RFC 5761 SRTCP-like Sender/Receiver Report on the active UDP slot.
+func (h *HopConn) SendRTCP() error {
+	h.mu.RLock()
+	slot := h.active
+	closed := h.closed
+	h.mu.RUnlock()
+	if closed || slot == nil {
+		return net.ErrClosed
+	}
+	return h.sendRTCPOnSlot(slot)
+}
+
+func (h *HopConn) sendRTCPOnSlot(slot *udpSlot) error {
+	h.mu.RLock()
+	peer := slot.peer
+	h.mu.RUnlock()
+	if peer == nil {
+		return nil
+	}
+	seq := slot.rtcpSeq.Add(1)
+	var pad [16]byte
+	_, _ = rand.Read(pad[:])
+	bp := GetBuf()
+	pkt := slot.codec.SealRTCP((*bp)[:0], h.outDir, seq, pad[:])
+	_, err := slot.conn.WriteToUDP(pkt, peer)
+	PutBuf(bp)
+	if err == nil {
+		h.lastTxUnix.Store(time.Now().UnixNano())
+	}
+	return err
 }
 
 // LastRx returns the timestamp of the last authenticated UDP packet received.
@@ -164,7 +213,9 @@ func (h *HopConn) sendOnSlot(slot *udpSlot, frameType uint8, payload []byte) err
 }
 
 // PrepareHopServer opens a new UDP slot on the server side alongside the active slot (make-before-break).
-// Once the client probes or sends data on the new slot, it becomes active and the old slot is retired after grace.
+// The active slot keeps transmitting (including FrameHopResp and in-flight KCP) until the client's
+// first authenticated STUN/RTP packet arrives on the new slot, at which point it is promoted to active
+// and the old slot drains for grace.
 func (h *HopConn) PrepareHopServer(conn *net.UDPConn, codec *Codec, grace time.Duration) {
 	newSlot := &udpSlot{
 		conn:  conn,
@@ -177,22 +228,57 @@ func (h *HopConn) PrepareHopServer(conn *net.UDPConn, codec *Codec, grace time.D
 		_ = conn.Close()
 		return
 	}
+	oldPending := h.pending
+	h.pending = newSlot
+	h.mu.Unlock()
+
+	if oldPending != nil {
+		_ = oldPending.conn.Close()
+	}
+	go h.readLoop(newSlot)
+
+	// Safety cleanup: if client never switches to newSlot within grace*2, close it so no FD leaks.
+	if grace > 0 {
+		go func(cand *udpSlot) {
+			t := time.NewTimer(grace * 2)
+			defer t.Stop()
+			select {
+			case <-t.C:
+				h.mu.Lock()
+				if h.pending == cand {
+					h.pending = nil
+					h.mu.Unlock()
+					_ = cand.conn.Close()
+					return
+				}
+				h.mu.Unlock()
+			case <-h.closeCh:
+				_ = cand.conn.Close()
+			}
+		}(newSlot)
+	}
+}
+
+func (h *HopConn) promotePendingServerSlot(slot *udpSlot, peer *net.UDPAddr) {
+	h.mu.Lock()
+	slot.peer = peer
+	if h.pending != slot {
+		h.mu.Unlock()
+		return
+	}
 	oldPrev := h.previous
-	h.previous = h.active
-	h.active = newSlot
+	oldActive := h.active
+	h.previous = oldActive
+	h.active = slot
+	h.pending = nil
 	h.mu.Unlock()
 
 	if oldPrev != nil {
 		_ = oldPrev.conn.Close()
 	}
-	go h.readLoop(newSlot)
-
-	if grace > 0 {
+	if oldActive != nil {
 		go func(old *udpSlot) {
-			if old == nil {
-				return
-			}
-			t := time.NewTimer(grace)
+			t := time.NewTimer(HopGracePeriod)
 			defer t.Stop()
 			select {
 			case <-t.C:
@@ -205,19 +291,24 @@ func (h *HopConn) PrepareHopServer(conn *net.UDPConn, codec *Codec, grace time.D
 			case <-h.closeCh:
 				_ = old.conn.Close()
 			}
-		}(h.previous)
+		}(oldActive)
 	}
 }
 
 // HopClient performs a make-before-break hop on the client side:
 // 1. Opens new local UDP socket targeting newPeer with newCodec.
-// 2. Sends FrameHopProbe and waits for the server's FrameHopProbe echo (up to probeTimeout).
+// 2. Sends RFC 5389 STUN Binding Request (with MESSAGE-INTEGRITY) and waits for STUN Binding Response.
 // 3. Atomically switches active slot to the new slot, keeping old slot draining for grace.
-// If the probe fails, the old slot remains untouched and an error is returned.
+// If the STUN probe fails, the old slot remains untouched and an error is returned.
 func (h *HopConn) HopClient(newConn *net.UDPConn, newCodec *Codec, newPeer *net.UDPAddr, probeTimeout, grace time.Duration) error {
-	probeCh := make(chan struct{}, 1)
+	var txID [12]byte
+	_, _ = rand.Read(txID[:])
+	waiter := &probeWaiter{
+		txID: txID,
+		ch:   make(chan struct{}, 1),
+	}
 	h.probeMu.Lock()
-	h.probes[newCodec.Epoch] = probeCh
+	h.probes[newCodec.Epoch] = waiter
 	h.probeMu.Unlock()
 	defer func() {
 		h.probeMu.Lock()
@@ -233,24 +324,26 @@ func (h *HopConn) HopClient(newConn *net.UDPConn, newCodec *Codec, newPeer *net.
 	}
 	go h.readLoop(cand)
 
-	// Send probes with jittered spacing (260..440ms) and random padding until echo arrives.
+	stunReq := BuildSTUNBindingRequest(newCodec.Key(), txID)
+
+	// Send STUN Binding Requests with jittered spacing (260..440ms) until authenticated response arrives.
 	deadline := time.NewTimer(probeTimeout)
 	defer deadline.Stop()
 	retry := time.NewTimer(jitterMs(350, 180))
 	defer retry.Stop()
 
-	_ = h.sendOnSlot(cand, FrameHopProbe, randomPad())
+	_, _ = cand.conn.WriteToUDP(stunReq, newPeer)
 	confirmed := false
 	for !confirmed {
 		select {
-		case <-probeCh:
+		case <-waiter.ch:
 			confirmed = true
 		case <-retry.C:
-			_ = h.sendOnSlot(cand, FrameHopProbe, randomPad())
+			_, _ = cand.conn.WriteToUDP(stunReq, newPeer)
 			retry.Reset(jitterMs(350, 180))
 		case <-deadline.C:
 			_ = newConn.Close()
-			return errors.New("h2u: hop probe timed out")
+			return errors.New("h2u: hop stun probe timed out")
 		case <-h.closeCh:
 			_ = newConn.Close()
 			return net.ErrClosed
@@ -295,7 +388,8 @@ func (h *HopConn) HopClient(newConn *net.UDPConn, newCodec *Codec, newPeer *net.
 	return nil
 }
 
-// ProbeInitial sends FrameHopProbe on the initial active slot (client side) and waits for server echo.
+// ProbeInitial sends an RFC 5389 STUN Binding Request on the initial active slot (client side)
+// and waits for the server's authenticated STUN Binding Success Response.
 func (h *HopConn) ProbeInitial(timeout time.Duration) error {
 	h.mu.RLock()
 	slot := h.active
@@ -304,9 +398,14 @@ func (h *HopConn) ProbeInitial(timeout time.Duration) error {
 		return net.ErrClosed
 	}
 	epoch := slot.codec.Epoch
-	probeCh := make(chan struct{}, 1)
+	var txID [12]byte
+	_, _ = rand.Read(txID[:])
+	waiter := &probeWaiter{
+		txID: txID,
+		ch:   make(chan struct{}, 1),
+	}
 	h.probeMu.Lock()
-	h.probes[epoch] = probeCh
+	h.probes[epoch] = waiter
 	h.probeMu.Unlock()
 	defer func() {
 		h.probeMu.Lock()
@@ -314,21 +413,23 @@ func (h *HopConn) ProbeInitial(timeout time.Duration) error {
 		h.probeMu.Unlock()
 	}()
 
+	stunReq := BuildSTUNBindingRequest(slot.codec.Key(), txID)
+
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	retry := time.NewTimer(jitterMs(350, 180))
 	defer retry.Stop()
 
-	_ = h.sendOnSlot(slot, FrameHopProbe, randomPad())
+	_, _ = slot.conn.WriteToUDP(stunReq, slot.peer)
 	for {
 		select {
-		case <-probeCh:
+		case <-waiter.ch:
 			return nil
 		case <-retry.C:
-			_ = h.sendOnSlot(slot, FrameHopProbe, randomPad())
+			_, _ = slot.conn.WriteToUDP(stunReq, slot.peer)
 			retry.Reset(jitterMs(350, 180))
 		case <-deadline.C:
-			return errors.New("h2u: initial udp probe timed out")
+			return errors.New("h2u: initial stun probe timed out")
 		case <-h.closeCh:
 			return net.ErrClosed
 		}
@@ -343,7 +444,50 @@ func (h *HopConn) readLoop(slot *udpSlot) {
 		if err != nil {
 			return
 		}
-		ftype, payload, _, err := slot.codec.OpenInPlace(buf[:n], h.inDir)
+		pkt := buf[:n]
+
+		// 1. RFC 5764 / RFC 7983 demux: STUN Binding Request / Response (first 2 bits == 00).
+		if IsSTUNPacket(pkt) {
+			if h.isServer {
+				txID, ok := VerifySTUNBindingRequest(pkt, slot.codec.Key())
+				if !ok {
+					continue
+				}
+				h.lastRxUnix.Store(time.Now().UnixNano())
+				h.promotePendingServerSlot(slot, addr)
+				resp := BuildSTUNBindingResponse(slot.codec.Key(), txID, addr)
+				_, _ = slot.conn.WriteToUDP(resp, addr)
+				h.lastTxUnix.Store(time.Now().UnixNano())
+			} else {
+				h.probeMu.Lock()
+				w := h.probes[slot.codec.Epoch]
+				h.probeMu.Unlock()
+				if w != nil && VerifySTUNBindingResponse(pkt, slot.codec.Key(), w.txID) {
+					h.lastRxUnix.Store(time.Now().UnixNano())
+					select {
+					case w.ch <- struct{}{}:
+					default:
+					}
+				}
+			}
+			continue
+		}
+
+		// 2. RFC 5761 RTP/RTCP mux: SRTCP-like Sender/Receiver Reports (PT=200/201).
+		if IsRTCPPacket(pkt) {
+			if err := slot.codec.OpenRTCPInPlace(pkt, h.inDir); err != nil {
+				continue
+			}
+			h.lastRxUnix.Store(time.Now().UnixNano())
+			if h.isServer {
+				h.promotePendingServerSlot(slot, addr)
+				_ = h.sendRTCPOnSlot(slot)
+			}
+			continue
+		}
+
+		// 3. RTP-wrapped encrypted H2U frames (KCP, UDP, in-band control).
+		ftype, payload, _, err := slot.codec.OpenInPlace(pkt, h.inDir)
 		if err != nil {
 			// Silently drop unauthenticated / malformed / replayed packets (anti-probing!).
 			continue
@@ -351,10 +495,8 @@ func (h *HopConn) readLoop(slot *udpSlot) {
 		h.lastRxUnix.Store(time.Now().UnixNano())
 
 		if h.isServer {
-			// Learn/roam client's external NAT IP:port on any authenticated packet.
-			h.mu.Lock()
-			slot.peer = addr
-			h.mu.Unlock()
+			// Learn/roam client's external NAT IP:port and promote pending hop slot if needed.
+			h.promotePendingServerSlot(slot, addr)
 		}
 
 		switch ftype {
@@ -384,13 +526,22 @@ func (h *HopConn) readLoop(slot *udpSlot) {
 				_ = h.sendOnSlot(slot, FrameHopProbe, randomPad())
 			} else {
 				h.probeMu.Lock()
-				if ch, ok := h.probes[slot.codec.Epoch]; ok {
+				if w, ok := h.probes[slot.codec.Epoch]; ok {
 					select {
-					case ch <- struct{}{}:
+					case w.ch <- struct{}{}:
 					default:
 					}
 				}
 				h.probeMu.Unlock()
+			}
+		case FrameHopReq, FrameHopResp, FrameClose:
+			h.mu.RLock()
+			fn := h.onControl
+			h.mu.RUnlock()
+			if fn != nil {
+				cp := make([]byte, len(payload))
+				copy(cp, payload)
+				go fn(ftype, cp)
 			}
 		}
 	}
@@ -443,8 +594,10 @@ func (h *HopConn) Close() error {
 		h.closed = true
 		a := h.active
 		p := h.previous
+		pend := h.pending
 		h.active = nil
 		h.previous = nil
+		h.pending = nil
 		h.mu.Unlock()
 		close(h.closeCh)
 		if a != nil {
@@ -452,6 +605,9 @@ func (h *HopConn) Close() error {
 		}
 		if p != nil {
 			_ = p.conn.Close()
+		}
+		if pend != nil {
+			_ = pend.conn.Close()
 		}
 	})
 	return nil

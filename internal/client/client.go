@@ -74,6 +74,9 @@ type Client struct {
 	udpMu      sync.RWMutex
 	udpFlows   map[uint32]chan udpRecvItem
 
+	hopRespMu sync.Mutex
+	hopRespCh chan proto.HopResponse
+
 	socksSrv *socks5.Server
 	closed   bool
 }
@@ -169,7 +172,14 @@ func (c *Client) Close() error {
 	if cancel != nil {
 		cancel()
 	}
-	if sid != 0 {
+	if hc != nil {
+		// Close session in-band over UDP so no TCP :443 traffic is generated on shutdown.
+		var buf [4]byte
+		binary.BigEndian.PutUint32(buf[:], sid)
+		_ = hc.SendFrame(proto.FrameClose, buf[:])
+		time.Sleep(20 * time.Millisecond)
+		_ = hc.SendFrame(proto.FrameClose, buf[:])
+	} else if sid != 0 {
 		_ = c.postClose(sid)
 	}
 	if sess != nil {
@@ -265,11 +275,14 @@ func (c *Client) connectUDP() error {
 
 	hopConn := proto.NewHopConn(sr.SessionID, false, localUDP, codec, udpAddr)
 	hopConn.SetUDPHandler(c.onServerUDPFrame)
+	hopConn.SetControlHandler(c.onServerControlFrame)
 	if err := hopConn.ProbeInitial(proto.UDPProbeTimeout); err != nil {
 		_ = hopConn.Close()
 		_ = c.postClose(sr.SessionID)
 		return err
 	}
+	// Close idle HTTP/2 control connection once UDP is established (stays silent for the session lifetime).
+	c.httpClient.CloseIdleConnections()
 
 	kcpSess, err := kcp.NewConn2(proto.VirtualAddr{SessionID: sr.SessionID}, nil, c.cfg.DataShards, c.cfg.ParityShards, hopConn)
 	if err != nil {
@@ -433,7 +446,61 @@ func (c *Client) h2RecoveryLoop(ctx context.Context) {
 	}
 }
 
+func (c *Client) onServerControlFrame(frameType uint8, payload []byte) {
+	if frameType != proto.FrameHopResp {
+		return
+	}
+	var hr proto.HopResponse
+	if err := json.Unmarshal(payload, &hr); err != nil {
+		return
+	}
+	c.hopRespMu.Lock()
+	ch := c.hopRespCh
+	c.hopRespMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- hr:
+		default:
+		}
+	}
+}
+
+func (c *Client) requestHopInBand(hc *proto.HopConn, epoch uint32) (proto.HopResponse, error) {
+	ch := make(chan proto.HopResponse, 1)
+	c.hopRespMu.Lock()
+	c.hopRespCh = ch
+	c.hopRespMu.Unlock()
+	defer func() {
+		c.hopRespMu.Lock()
+		if c.hopRespCh == ch {
+			c.hopRespCh = nil
+		}
+		c.hopRespMu.Unlock()
+	}()
+
+	var req [4]byte
+	binary.BigEndian.PutUint32(req[:], epoch)
+	_ = hc.SendFrame(proto.FrameHopReq, req[:])
+
+	deadline := time.NewTimer(2500 * time.Millisecond)
+	defer deadline.Stop()
+	retry := time.NewTicker(350 * time.Millisecond)
+	defer retry.Stop()
+
+	for {
+		select {
+		case hr := <-ch:
+			return hr, nil
+		case <-retry.C:
+			_ = hc.SendFrame(proto.FrameHopReq, req[:])
+		case <-deadline.C:
+			return proto.HopResponse{}, errors.New("in-band hop timed out")
+		}
+	}
+}
+
 // ForceHop triggers an immediate make-before-break UDP port & key hop.
+// Negotiates in-band over the active UDP tunnel (zero HTTP/2 traffic); falls back to HTTP/2 /hop only on timeout.
 func (c *Client) ForceHop() error {
 	c.mu.RLock()
 	mode := c.mode
@@ -447,36 +514,39 @@ func (c *Client) ForceHop() error {
 		return errors.New("h2u: not in udp mode")
 	}
 
-	reqBody, _ := json.Marshal(proto.HopRequest{SessionID: sid, Epoch: epoch})
-	req, err := http.NewRequest(http.MethodPost, c.cfg.ServerURL+proto.PathHop, bytes.NewReader(reqBody))
+	hr, err := c.requestHopInBand(hc, epoch)
 	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(proto.HeaderAuth, c.cfg.PSK)
+		// Fallback to HTTP/2 /hop (e.g. if server restarted and dropped UDP state).
+		reqBody, _ := json.Marshal(proto.HopRequest{SessionID: sid, Epoch: epoch})
+		req, rerr := http.NewRequest(http.MethodPost, c.cfg.ServerURL+proto.PathHop, bytes.NewReader(reqBody))
+		if rerr != nil {
+			return rerr
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(proto.HeaderAuth, c.cfg.PSK)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	resp, err := c.httpClient.Do(req.WithContext(ctx))
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusGone {
-		log.Printf("[client] hop returned 410 Gone (server restarted?), reconnecting session")
-		c.mu.RLock()
-		curSess := c.smuxSess
-		c.mu.RUnlock()
-		_ = c.reconnectIfSame(curSess)
-		return nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("hop endpoint returned %d", resp.StatusCode)
-	}
-
-	var hr proto.HopResponse
-	if err := json.NewDecoder(resp.Body).Decode(&hr); err != nil {
-		return err
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		resp, derr := c.httpClient.Do(req.WithContext(ctx))
+		if derr != nil {
+			return derr
+		}
+		defer resp.Body.Close()
+		defer c.httpClient.CloseIdleConnections()
+		if resp.StatusCode == http.StatusGone {
+			log.Printf("[client] hop returned 410 Gone (server restarted?), reconnecting session")
+			c.mu.RLock()
+			curSess := c.smuxSess
+			c.mu.RUnlock()
+			_ = c.reconnectIfSame(curSess)
+			return nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("hop endpoint returned %d", resp.StatusCode)
+		}
+		if derr := json.NewDecoder(resp.Body).Decode(&hr); derr != nil {
+			return derr
+		}
 	}
 	newKey, err := base64.StdEncoding.DecodeString(hr.KeyB64)
 	if err != nil {
@@ -527,8 +597,9 @@ func (c *Client) ForceHop() error {
 }
 
 func (c *Client) udpMaintenanceLoop(ctx context.Context, sid uint32, hc *proto.HopConn, sess *smux.Session, hopMin, hopMax int) {
-	kaTimer := time.NewTimer(randDuration(proto.KeepaliveMin, proto.KeepaliveMax))
-	defer kaTimer.Stop()
+	// Periodic RFC 5761 RTCP Receiver Report (every 3..6s, even under load, matching WebRTC RTP/RTCP mux).
+	rtcpTimer := time.NewTimer(randDuration(3*time.Second, 6*time.Second))
+	defer rtcpTimer.Stop()
 
 	hopTimer := time.NewTimer(randDuration(time.Duration(hopMin)*time.Second, time.Duration(hopMax)*time.Second))
 	defer hopTimer.Stop()
@@ -537,13 +608,9 @@ func (c *Client) udpMaintenanceLoop(ctx context.Context, sid uint32, hc *proto.H
 		select {
 		case <-ctx.Done():
 			return
-		case <-kaTimer.C:
-			if time.Since(hc.LastTx()) >= 15*time.Second {
-				pad := make([]byte, 20+int(randDuration(0, 80)))
-				_, _ = rand.Read(pad)
-				_ = hc.SendFrame(proto.FrameKeepalive, pad)
-			}
-			kaTimer.Reset(randDuration(proto.KeepaliveMin, proto.KeepaliveMax))
+		case <-rtcpTimer.C:
+			_ = hc.SendRTCP()
+			rtcpTimer.Reset(randDuration(3*time.Second, 6*time.Second))
 		case <-hopTimer.C:
 			if err := c.ForceHop(); err != nil {
 				log.Printf("[client] scheduled hop failed: %v", err)

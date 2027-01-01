@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -47,15 +48,17 @@ type udpFlow struct {
 }
 
 type activeSession struct {
-	id          uint32
-	pt          uint8
-	epoch       uint32
-	hopConn     *proto.HopConn
-	kcpListener *kcp.Listener
-	smuxSess    *smux.Session
-	mu          sync.Mutex
-	udpFlows    map[uint32]*udpFlow
-	closed      bool
+	id              uint32
+	pt              uint8
+	epoch           uint32
+	hopConn         *proto.HopConn
+	kcpListener     *kcp.Listener
+	smuxSess        *smux.Session
+	mu              sync.Mutex
+	udpFlows        map[uint32]*udpFlow
+	lastHopReqEpoch uint32
+	lastHopResp     proto.HopResponse
+	closed          bool
 }
 
 func (s *activeSession) close() {
@@ -318,6 +321,9 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		kcpListener: kcpLn,
 	}
 	hopConn.SetUDPHandler(sess.handleUDPDatagram)
+	hopConn.SetControlHandler(func(ft uint8, payload []byte) {
+		s.handleInBandControl(sess, ft, payload)
+	})
 
 	s.mu.Lock()
 	s.sessions[sid] = sess
@@ -339,6 +345,96 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+func (s *Server) performHop(sess *activeSession, clientEpoch uint32) (proto.HopResponse, error) {
+	sess.mu.Lock()
+	if sess.closed {
+		sess.mu.Unlock()
+		return proto.HopResponse{}, errors.New("session closed")
+	}
+	// Idempotent retry: if client retransmitted FrameHopReq for the same epoch, return the cached HopResponse.
+	if clientEpoch > 0 && sess.lastHopReqEpoch == clientEpoch && sess.lastHopResp.UDPPort != 0 {
+		resp := sess.lastHopResp
+		sess.mu.Unlock()
+		return resp, nil
+	}
+	sess.mu.Unlock()
+
+	udpConn, udpPort, err := s.allocateUDP()
+	if err != nil {
+		return proto.HopResponse{}, err
+	}
+
+	newSSRC := binary.BigEndian.Uint32(randBytes(4))
+	if newSSRC == 0 {
+		newSSRC = 1
+	}
+	newPT := uint8(0x60 + (randBytes(1)[0] & 0x1f))
+	newKey := randBytes(32)
+
+	sess.mu.Lock()
+	if sess.closed {
+		sess.mu.Unlock()
+		_ = udpConn.Close()
+		return proto.HopResponse{}, errors.New("session closed")
+	}
+	if clientEpoch > 0 && sess.lastHopReqEpoch == clientEpoch && sess.lastHopResp.UDPPort != 0 {
+		resp := sess.lastHopResp
+		sess.mu.Unlock()
+		_ = udpConn.Close()
+		return resp, nil
+	}
+	sess.epoch++
+	newEpoch := sess.epoch
+	newCodec, err := proto.NewCodec(newSSRC, newEpoch, newPT, newKey)
+	if err != nil {
+		sess.mu.Unlock()
+		_ = udpConn.Close()
+		return proto.HopResponse{}, err
+	}
+	grace := proto.HopGracePeriod
+	resp := proto.HopResponse{
+		SessionID:   sess.id,
+		WireSSRC:    newSSRC,
+		PayloadType: newPT,
+		KeyB64:      base64.StdEncoding.EncodeToString(newKey),
+		UDPPort:     udpPort,
+		Epoch:       newEpoch,
+		GraceSec:    int(grace.Seconds()),
+	}
+	sess.lastHopReqEpoch = clientEpoch
+	sess.lastHopResp = resp
+	sess.mu.Unlock()
+
+	sess.hopConn.PrepareHopServer(udpConn, newCodec, grace)
+	log.Printf("[server] session %08x hop -> epoch=%d udp=:%d ssrc=%08x pt=0x%02x (grace=%s)", sess.id, newEpoch, udpPort, newSSRC, newPT, grace)
+	return resp, nil
+}
+
+func (s *Server) handleInBandControl(sess *activeSession, frameType uint8, payload []byte) {
+	switch frameType {
+	case proto.FrameHopReq:
+		var clientEpoch uint32
+		if len(payload) >= 4 {
+			clientEpoch = binary.BigEndian.Uint32(payload[:4])
+		}
+		resp, err := s.performHop(sess, clientEpoch)
+		if err != nil {
+			return
+		}
+		b, err := json.Marshal(resp)
+		if err != nil {
+			return
+		}
+		_ = sess.hopConn.SendFrame(proto.FrameHopResp, b)
+	case proto.FrameClose:
+		s.mu.Lock()
+		delete(s.sessions, sess.id)
+		s.mu.Unlock()
+		sess.close()
+		log.Printf("[server] session %08x closed in-band", sess.id)
+	}
+}
+
 func (s *Server) handleHop(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || !s.checkAuth(r) {
 		http.NotFound(w, r)
@@ -358,48 +454,10 @@ func (s *Server) handleHop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	udpConn, udpPort, err := s.allocateUDP()
+	resp, err := s.performHop(sess, req.Epoch)
 	if err != nil {
-		http.Error(w, "udp alloc failed", http.StatusServiceUnavailable)
+		http.Error(w, err.Error(), http.StatusGone)
 		return
-	}
-
-	sess.mu.Lock()
-	if sess.closed {
-		sess.mu.Unlock()
-		_ = udpConn.Close()
-		http.Error(w, "session closed", http.StatusGone)
-		return
-	}
-	sess.epoch++
-	newEpoch := sess.epoch
-	sess.mu.Unlock()
-
-	newSSRC := binary.BigEndian.Uint32(randBytes(4))
-	if newSSRC == 0 {
-		newSSRC = 1
-	}
-	newPT := uint8(0x60 + (randBytes(1)[0] & 0x1f))
-	newKey := randBytes(32)
-	newCodec, err := proto.NewCodec(newSSRC, newEpoch, newPT, newKey)
-	if err != nil {
-		_ = udpConn.Close()
-		http.Error(w, "codec error", http.StatusInternalServerError)
-		return
-	}
-
-	grace := proto.HopGracePeriod
-	sess.hopConn.PrepareHopServer(udpConn, newCodec, grace)
-
-	log.Printf("[server] session %08x hop -> epoch=%d udp=:%d ssrc=%08x pt=0x%02x (grace=%s)", sess.id, newEpoch, udpPort, newSSRC, newPT, grace)
-	resp := proto.HopResponse{
-		SessionID:   sess.id,
-		WireSSRC:    newSSRC,
-		PayloadType: newPT,
-		KeyB64:      base64.StdEncoding.EncodeToString(newKey),
-		UDPPort:     udpPort,
-		Epoch:       newEpoch,
-		GraceSec:    int(grace.Seconds()),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
