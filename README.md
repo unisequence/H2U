@@ -2,7 +2,7 @@
 
 **English** | [Русский](README.ru.md)
 
-H2U (*HTTP/2-to-UDP*, a.k.a. *Uranium Hydride*) is an experimental proxy transport written in Go. It splits control signaling and data delivery: session setup, key exchange, and port rotation run over ordinary HTTP/2 behind `nginx` on `:443`, while bulk traffic goes over zero-handshake UDP packets masked as RTP/SRTP. When UDP is blocked or throttled, traffic falls back to the same HTTP/2 connection.
+H2U (*HTTP/2-to-UDP*, a.k.a. *Uranium Hydride*) is an experimental proxy transport written in Go. It splits control signaling and data delivery: initial session setup and key exchange happen once over ordinary HTTP/2 behind `nginx` on `:443`, after which the TCP connection goes idle and bulk traffic—including port rotation and teardown—runs over UDP masked as WebRTC/SDES-SRTP (`STUN Binding` + `RTP/RTCP mux` + `ChaCha20-Poly1305`). When UDP is blocked or throttled, traffic falls back to the same HTTP/2 endpoint.
 
 This is a working prototype built to run on Linux servers, desktops, and OpenWrt routers (`aarch64` and `mipsel_24kc`), exposing a local SOCKS5 listener (`TCP CONNECT` + `UDP ASSOCIATE`) so it plugs into `mihomo` or any SOCKS5 client without patching them.
 
@@ -10,21 +10,23 @@ This is a working prototype built to run on Linux servers, desktops, and OpenWrt
 
 ```
 client (SOCKS5 :10808)
-  ├── TCP/443 (TLS 1.3 + HTTP/2 behind nginx)
+  ├── TCP/443 (TLS 1.3 + HTTP/2 behind nginx, idle once UDP is up)
   │     ├── POST /h2u/v1/session   -> ephemeral key, SSRC, PT, random UDP port
-  │     ├── POST /h2u/v1/hop       -> new UDP port, key, SSRC, PT (make-before-break)
-  │     ├── POST /h2u/v1/close     -> teardown
+  │     ├── POST /h2u/v1/hop       -> fallback hop endpoint if in-band UDP hop times out
   │     └── POST /h2u/v1/stream    -> full-duplex HTTP/2 fallback when UDP is unavailable
-  └── UDP (dynamic server port pool)
-        └── 12B RTP-like header (AAD) + ChaCha20-Poly1305
+  └── UDP (dynamic server port pool, RFC 5764/5761 mux)
+        ├── RFC 5389 STUN Binding  -> authenticated port probe (MESSAGE-INTEGRITY + XOR-MAPPED-ADDRESS)
+        ├── RFC 5761 SRTCP SR/RR   -> periodic keepalive / reports (PT 200/201, same SSRC)
+        └── 12B RTP v2 header (90 kHz ts, 16-bit seq + ROC) + ChaCha20-Poly1305
               ├── KCP + smux       -> TCP streams
-              └── raw FrameUDP     -> UDP datagrams (bypasses KCP)
+              ├── raw FrameUDP     -> UDP datagrams (bypasses KCP)
+              └── in-band control  -> make-before-break port/key hops & session close
 ```
 
 Key design details:
-- **No UDP handshake.** Session keys, dynamic RTP payload type (`0x60..0x7f`), SSRC, and UDP port are negotiated inside TLS 1.3. The client sends an authenticated probe packet first to open NAT, and data flows immediately.
-- **Make-before-break port hopping.** On schedule (default 10–20 min with jitter), the server opens a new UDP port with a fresh key, SSRC, payload type, and randomized RTP sequence/timestamp bases. The old slot stays alive for a 6-second grace window while the client verifies the new port, so active TCP streams do not drop.
-- **Zero-padding / anti-probing.** Unauthenticated HTTP requests return `404 Not Found`. Unauthenticated or replayed UDP packets (2048-packet sliding window) are dropped silently. Probes and keepalives carry random 20–120 byte padding and jittered intervals.
+- **SDES-SRTP / WebRTC-like UDP wire format.** Session keys, dynamic RTP payload type (`0x60..0x7f`), SSRC, and UDP port are negotiated once inside TLS 1.3. Each UDP port starts with a valid RFC 5389 STUN Binding Request/Response (authenticated with HMAC-SHA1 `MESSAGE-INTEGRITY`), carries periodic SRTCP Sender/Receiver Reports (`PT=200/201`) on the same port, and uses a real 90 kHz RTP clock with RFC 3711 16-bit sequence rollover (`ROC`).
+- **In-band make-before-break port hopping.** On schedule (default 10–20 min with jitter), the client negotiates a new UDP port, key, SSRC, and payload type directly inside the active UDP stream—so `:443` stays completely silent during the session. The old slot remains alive for a 6-second grace window while the client completes STUN Binding on the new port, keeping active TCP streams intact.
+- **Anti-probing & replay protection.** Unauthenticated HTTP requests return `404 Not Found`. Unauthenticated STUN/RTCP/RTP or replayed UDP packets (2048-packet sliding window) are dropped silently.
 - **Non-Chrome uTLS.** Default `"fingerprint": "auto"` uses Firefox uTLS and falls back through `firefox -> safari -> ios -> native` (compact classical `X25519` ClientHello without PQ fragmentation) only if a handshake fails.
 - **Automatic fallback and recovery.** If UDP does not answer within 2.5 s or dies mid-session, the client switches to a full-duplex `smux` stream over `POST /h2u/v1/stream` and probes UDP periodically with exponential backoff (`30s -> 5m`).
 
@@ -91,7 +93,7 @@ proxies:
 
 ## Tuning notes
 
-- `kcp_wnd`: default `2048` packets works well on desktops/VPS at 80–120 ms RTT. On memory-constrained MIPS routers (128–256 MB RAM), lowering it to `512`–`1024` keeps memory footprint small.
+- `kcp_wnd`: default `1024` packets (with `ACKNoDelay` enabled) balances throughput and low retransmit overhead at 80–120 ms RTT. On memory-constrained MIPS routers (128 MB RAM), lowering it to `512` keeps memory usage small.
 - `data_shards` / `parity_shards`: optional Reed-Solomon FEC (default `0`/`0`, disabled). Must match on both client and server; try `10`/`3` on lossy mobile links.
 - `fingerprint`: `"auto"` (default), `"firefox"`, `"safari"`, `"ios"`, or `"native"`.
 
