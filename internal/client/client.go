@@ -452,6 +452,11 @@ func (c *Client) ForceHop() error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusGone {
+		log.Printf("[client] hop returned 410 Gone (server restarted?), reconnecting session")
+		_ = c.connect()
+		return nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("hop endpoint returned %d", resp.StatusCode)
 	}
@@ -565,27 +570,43 @@ func (c *Client) postClose(sid uint32) error {
 }
 
 // DialTarget opens a proxied TCP stream to host:port over the active transport (UDP-KCP or HTTP/2 fallback).
+// If the active session stalls (e.g. server restarted or UDP blocked mid-flight), it reconnects once automatically.
 func (c *Client) DialTarget(host string, port uint16) (net.Conn, error) {
-	sess, err := c.activeSmux()
+	for attempt := 0; attempt < 2; attempt++ {
+		sess, err := c.activeSmux()
+		if err != nil {
+			return nil, err
+		}
+
+		stream, err := c.dialOnSmux(sess, host, port)
+		if err == nil {
+			return stream, nil
+		}
+		if attempt == 0 {
+			log.Printf("[client] stream open failed (%v), reconnecting transport...", err)
+			c.mu.Lock()
+			if c.cancelLoop != nil {
+				c.cancelLoop()
+				c.cancelLoop = nil
+			}
+			c.mu.Unlock()
+			_ = sess.Close()
+			if rerr := c.connect(); rerr != nil {
+				return nil, rerr
+			}
+			continue
+		}
+		return nil, err
+	}
+	return nil, errors.New("h2u: dial failed")
+}
+
+func (c *Client) dialOnSmux(sess *smux.Session, host string, port uint16) (net.Conn, error) {
+	stream, err := sess.OpenStream()
 	if err != nil {
 		return nil, err
 	}
-
-	stream, err := sess.OpenStream()
-	if err != nil {
-		if rerr := c.connect(); rerr != nil {
-			return nil, rerr
-		}
-		sess, err = c.activeSmux()
-		if err != nil {
-			return nil, err
-		}
-		stream, err = sess.OpenStream()
-		if err != nil {
-			return nil, err
-		}
-	}
-
+	_ = stream.SetDeadline(time.Now().Add(4 * time.Second))
 	if _, err := stream.Write([]byte{proto.StreamKindTCP}); err != nil {
 		_ = stream.Close()
 		return nil, err
@@ -599,6 +620,7 @@ func (c *Client) DialTarget(host string, port uint16) (net.Conn, error) {
 		_ = stream.Close()
 		return nil, err
 	}
+	_ = stream.SetDeadline(time.Time{})
 	if status[0] != 0x00 {
 		_ = stream.Close()
 		return nil, fmt.Errorf("remote dial failed for %s:%d", host, port)
