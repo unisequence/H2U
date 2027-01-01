@@ -36,7 +36,7 @@ type Config struct {
 	UDPPortMax   int    `json:"udp_port_max"`
 	HopMinSec    int    `json:"hop_min_sec"`
 	HopMaxSec    int    `json:"hop_max_sec"`
-	KCPWindow    int    `json:"kcp_wnd"`       // KCP send/recv window in packets (0 = 2048)
+	KCPWindow    int    `json:"kcp_wnd"`       // KCP send/recv window in packets (0 = 1024)
 	DataShards   int    `json:"data_shards"`   // optional Reed-Solomon FEC data shards (0 = disabled)
 	ParityShards int    `json:"parity_shards"` // optional Reed-Solomon FEC parity shards (0 = disabled)
 }
@@ -174,7 +174,7 @@ func New(cfg Config) *Server {
 		cfg.HopMaxSec = cfg.HopMinSec + 600
 	}
 	if cfg.KCPWindow <= 0 {
-		cfg.KCPWindow = 2048
+		cfg.KCPWindow = 1024
 	}
 	return &Server{
 		cfg:      cfg,

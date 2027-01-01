@@ -41,7 +41,7 @@ type Config struct {
 	ForceFallback bool   `json:"force_fallback"` // force HTTP/2 fallback (skip UDP, useful for testing)
 	HopMinSec     int    `json:"hop_min_sec"`    // override server hop interval (0 = use server default)
 	HopMaxSec     int    `json:"hop_max_sec"`
-	KCPWindow     int    `json:"kcp_wnd"`        // KCP send/recv window in packets (0 = 2048)
+	KCPWindow     int    `json:"kcp_wnd"`        // KCP send/recv window in packets (0 = 1024)
 	DataShards    int    `json:"data_shards"`    // optional FEC data shards (must match server)
 	ParityShards  int    `json:"parity_shards"`  // optional FEC parity shards (must match server)
 }
@@ -92,7 +92,7 @@ func New(cfg Config) (*Client, error) {
 		cfg.Listen = "127.0.0.1:10808"
 	}
 	if cfg.KCPWindow <= 0 {
-		cfg.KCPWindow = 2048
+		cfg.KCPWindow = 1024
 	}
 
 	var tr http.RoundTripper
@@ -412,7 +412,16 @@ func (c *Client) h2RecoveryLoop(ctx context.Context) {
 			if closed || mode == "udp" {
 				return
 			}
-			if err := c.connectUDP(); err == nil {
+			c.reconnectMu.Lock()
+			c.mu.RLock()
+			stillFallback := !c.closed && c.mode != "udp"
+			c.mu.RUnlock()
+			var recErr error
+			if stillFallback {
+				recErr = c.connectUDP()
+			}
+			c.reconnectMu.Unlock()
+			if stillFallback && recErr == nil {
 				log.Printf("[client] recovered from HTTP/2 fallback back to UDP")
 				return
 			}
@@ -455,7 +464,10 @@ func (c *Client) ForceHop() error {
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusGone {
 		log.Printf("[client] hop returned 410 Gone (server restarted?), reconnecting session")
-		_ = c.connect()
+		c.mu.RLock()
+		curSess := c.smuxSess
+		c.mu.RUnlock()
+		_ = c.reconnectIfSame(curSess)
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -538,15 +550,16 @@ func (c *Client) udpMaintenanceLoop(ctx context.Context, sid uint32, hc *proto.H
 			}
 			hopTimer.Reset(randDuration(time.Duration(hopMin)*time.Second, time.Duration(hopMax)*time.Second))
 		case <-sess.CloseChan():
+			c.reconnectMu.Lock()
 			c.mu.RLock()
 			closed := c.closed
-			same := c.sessionID == sid
+			same := c.sessionID == sid && c.smuxSess == sess
 			c.mu.RUnlock()
-			if closed || !same {
-				return
+			if !closed && same {
+				log.Printf("[client] UDP smux closed, switching to HTTP/2 fallback")
+				_ = c.connectH2Fallback()
 			}
-			log.Printf("[client] UDP smux closed, switching to HTTP/2 fallback")
-			_ = c.connectH2Fallback()
+			c.reconnectMu.Unlock()
 			return
 		}
 	}
@@ -621,11 +634,14 @@ func (c *Client) DialTarget(host string, port uint16) (net.Conn, error) {
 				}
 				continue
 			}
-			// Another goroutine may have just closed sess during a reconnect; retry on new session.
-			if rerr := c.reconnectIfSame(sess); rerr != nil {
-				return nil, rerr
+			// If another goroutine already swapped the session while our dial was in flight,
+			// retry once on the new session without tearing anything down.
+			c.mu.RLock()
+			cur := c.smuxSess
+			c.mu.RUnlock()
+			if cur != nil && cur != sess && !cur.IsClosed() {
+				continue
 			}
-			continue
 		}
 		return nil, err
 	}
@@ -673,7 +689,7 @@ func (c *Client) activeSmux() (*smux.Session, error) {
 	sess := c.smuxSess
 	c.mu.RUnlock()
 	if sess == nil || sess.IsClosed() {
-		if err := c.connect(); err != nil {
+		if err := c.reconnectIfSame(sess); err != nil {
 			return nil, err
 		}
 		c.mu.RLock()
