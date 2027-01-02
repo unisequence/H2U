@@ -2,6 +2,7 @@ package proto
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"net"
 	"testing"
 )
@@ -37,7 +38,42 @@ func TestSTUNBindingRoundTrip(t *testing.T) {
 	}
 }
 
-func TestRTCPAndROCRollover(t *testing.T) {
+func TestSTUNReplayCannotHijackPeer(t *testing.T) {
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	codec, err := NewCodec(0x11223344, 1, 0x6a, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc := NewHopConn(0x11223344, true, srvConn, codec, nil)
+	defer hc.Close()
+
+	var txID [12]byte
+	_, _ = rand.Read(txID[:])
+	legit := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40001}
+	attacker := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40002}
+
+	if !hc.bindSTUNServerSlot(hc.active, txID, legit) {
+		t.Fatal("expected initial STUN bind from legit peer to succeed")
+	}
+	if hc.bindSTUNServerSlot(hc.active, txID, attacker) {
+		t.Fatal("replayed STUN from attacker must be rejected")
+	}
+	var txID2 [12]byte
+	_, _ = rand.Read(txID2[:])
+	if hc.bindSTUNServerSlot(hc.active, txID2, attacker) {
+		t.Fatal("STUN with new txID from attacker on already-bound slot must be rejected")
+	}
+	if !udpAddrEqual(hc.active.peer, legit) {
+		t.Fatalf("peer was hijacked: got %v want %v", hc.active.peer, legit)
+	}
+}
+
+func TestRTCPAndDistinctSSRCAndROCRollover(t *testing.T) {
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
 	tx, err := NewCodec(0x11223344, 1, 0x6a, key)
@@ -49,21 +85,30 @@ func TestRTCPAndROCRollover(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Test RTCP RR/SR authentication + replay protection.
-	rtcpPkt := tx.SealRTCP(nil, DirClientToServer, 1, []byte("hello-rtcp-12345"))
-	if !IsRTCPPacket(rtcpPkt) {
-		t.Fatal("expected IsRTCPPacket=true")
+	// Distinct SSRCs for C2S vs S2C.
+	c2sPkt := tx.Seal(nil, DirClientToServer, 1, FrameKCP, []byte("a"))
+	s2cPkt := tx.Seal(nil, DirServerToClient, 1, FrameKCP, []byte("b"))
+	if binary.BigEndian.Uint32(c2sPkt[8:12]) == binary.BigEndian.Uint32(s2cPkt[8:12]) {
+		t.Fatal("expected distinct SSRC for C2S and S2C")
 	}
-	if len(rtcpPkt)%4 != 0 {
-		t.Fatalf("RTCP packet not 32-bit aligned: len=%d", len(rtcpPkt))
+
+	// RFC 3550/3711 RTCP RR (52B, length=7) and SR (72B, length=12).
+	rr := tx.SealRTCP(nil, DirClientToServer, 1, []byte("hello-rtcp-12345"))
+	if !IsRTCPPacket(rr) || len(rr) != 52 || binary.BigEndian.Uint16(rr[2:4]) != 7 {
+		t.Fatalf("bad RR: len=%d rtcpLen=%d", len(rr), binary.BigEndian.Uint16(rr[2:4]))
 	}
-	cp := append([]byte(nil), rtcpPkt...)
-	if err := rx.OpenRTCPInPlace(cp, DirClientToServer); err != nil {
-		t.Fatalf("OpenRTCPInPlace failed: %v", err)
+	sr := tx.SealRTCP(nil, DirServerToClient, 1, []byte("hello-rtcp-12345"))
+	if !IsRTCPPacket(sr) || len(sr) != 72 || binary.BigEndian.Uint16(sr[2:4]) != 12 {
+		t.Fatalf("bad SR: len=%d rtcpLen=%d", len(sr), binary.BigEndian.Uint16(sr[2:4]))
 	}
-	cp2 := append([]byte(nil), rtcpPkt...)
-	if err := rx.OpenRTCPInPlace(cp2, DirClientToServer); err != ErrReplay {
-		t.Fatalf("expected ErrReplay on duplicate RTCP, got %v", err)
+	if err := rx.OpenRTCPInPlace(append([]byte(nil), rr...), DirClientToServer); err != nil {
+		t.Fatalf("OpenRTCPInPlace RR failed: %v", err)
+	}
+	if err := rx.OpenRTCPInPlace(append([]byte(nil), rr...), DirClientToServer); err != ErrReplay {
+		t.Fatalf("expected ErrReplay on duplicate RR, got %v", err)
+	}
+	if err := tx.OpenRTCPInPlace(append([]byte(nil), sr...), DirServerToClient); err != nil {
+		t.Fatalf("OpenRTCPInPlace SR failed: %v", err)
 	}
 
 	// Test RFC 3711 ROC rollover across 65535 -> 65536 -> 131072 including out-of-order packets.

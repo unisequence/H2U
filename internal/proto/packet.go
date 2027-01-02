@@ -15,12 +15,12 @@ import (
 )
 
 const (
-	// RTP-like outer header is 12 bytes and used as AEAD Additional Authenticated Data (AAD).
-	// Byte 0:   0x80 (RTP v2, V=2, P=0, X=0, CC=0)
-	// Byte 1:   payload type (0x60..0x7f, dynamic RTP PT)
-	// Byte 2-3: uint16 low bits of sequence
-	// Byte 4-7: uint32 low 32 bits of sequence (looks like RTP timestamp / counter)
-	// Byte 8-11: uint32 SSRC = session_id
+	// RTP v2 outer header is 12 bytes and used as AEAD Additional Authenticated Data (AAD).
+	// Byte 0:    0x80 (RTP v2, V=2, P=0, X=0, CC=0)
+	// Byte 1:    M-bit (0x80 on sub-MTU packets) | dynamic payload type (0x60..0x7f)
+	// Byte 2-3:  uint16 masked 16-bit sequence number (with RFC 3711 ROC on receiver)
+	// Byte 4-7:  uint32 90 kHz 30fps-quantized RTP timestamp
+	// Byte 8-11: uint32 SSRC (distinct per direction: wireSSRC for C->S, derived for S->C)
 	OuterHeaderLen = 12
 	AEADTagLen     = chacha20poly1305.Overhead // 16 bytes
 	FrameTypeLen   = 1
@@ -149,12 +149,14 @@ func (w *ReplayWindow) shiftLeft(n uint64) {
 }
 
 // Codec encrypts and decrypts H2U UDP datagrams for a single (wireSSRC, epoch) key.
-// RTP sequence uses RFC 3711 16-bit sequence + Rollover Counter (ROC); timestamp uses a real 90 kHz clock.
+// Subkeys for AEAD, STUN MESSAGE-INTEGRITY, and RTP/RTCP masks are domain-separated via SHA-256.
+// RTP uses distinct SSRC per direction, RFC 3711 16-bit sequence + ROC, and a 90 kHz 30fps clock.
 type Codec struct {
-	SessionID   uint32 // Wire SSRC (rotated on every hop)
+	SessionID   uint32 // C->S wire SSRC (rotated on every hop)
+	ssrcS2C     uint32 // Distinct S->C wire SSRC (derived from epoch key)
 	Epoch       uint32
 	PayloadType uint8
-	key         []byte
+	stunKey     []byte
 	startTime   time.Time
 	seqBaseC2S  uint16
 	tsBaseC2S   uint32
@@ -172,40 +174,67 @@ type Codec struct {
 	rxInit   bool
 }
 
-// NewCodec creates a ChaCha20-Poly1305 codec from a 32-byte key with randomized RTP seq/ts bases.
+func deriveSubkey(label string, key []byte) [32]byte {
+	h := sha256.New()
+	h.Write([]byte(label))
+	h.Write(key)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// NewCodec creates a ChaCha20-Poly1305 codec from a 32-byte epoch key with domain-separated subkeys
+// and randomized per-direction RTP SSRC/seq/ts bases.
 func NewCodec(wireSSRC, epoch uint32, pt uint8, key []byte) (*Codec, error) {
-	aead, err := chacha20poly1305.New(key)
+	if len(key) != chacha20poly1305.KeySize {
+		return nil, fmt.Errorf("h2u: invalid key size %d", len(key))
+	}
+	aeadKey := deriveSubkey("h2u-aead-v3", key)
+	stunSum := deriveSubkey("h2u-stun-v3", key)
+	maskSum := deriveSubkey("h2u-mask-v3", key)
+
+	aead, err := chacha20poly1305.New(aeadKey[:])
 	if err != nil {
 		return nil, err
 	}
-	keyCopy := make([]byte, len(key))
-	copy(keyCopy, key)
+	stunKey := make([]byte, 32)
+	copy(stunKey, stunSum[:])
 
-	h := sha256.New()
-	h.Write([]byte("h2u-rtp-mask-v2"))
-	h.Write(keyCopy)
-	var sum [32]byte
-	h.Sum(sum[:0])
+	ssrcS2C := binary.BigEndian.Uint32(maskSum[20:24])
+	if ssrcS2C == 0 || ssrcS2C == wireSSRC {
+		ssrcS2C = wireSSRC ^ 0x5a3c96f1
+		if ssrcS2C == 0 {
+			ssrcS2C = 1
+		}
+	}
 
 	return &Codec{
 		SessionID:   wireSSRC,
+		ssrcS2C:     ssrcS2C,
 		Epoch:       epoch,
 		PayloadType: pt,
-		key:         keyCopy,
+		stunKey:     stunKey,
 		startTime:   time.Now(),
-		seqBaseC2S:  binary.BigEndian.Uint16(sum[0:2]),
-		tsBaseC2S:   binary.BigEndian.Uint32(sum[2:6]),
-		seqBaseS2C:  binary.BigEndian.Uint16(sum[6:8]),
-		tsBaseS2C:   binary.BigEndian.Uint32(sum[8:12]),
-		rtcpBaseC2S: binary.BigEndian.Uint32(sum[12:16]),
-		rtcpBaseS2C: binary.BigEndian.Uint32(sum[16:20]),
+		seqBaseC2S:  binary.BigEndian.Uint16(maskSum[0:2]),
+		tsBaseC2S:   binary.BigEndian.Uint32(maskSum[2:6]),
+		seqBaseS2C:  binary.BigEndian.Uint16(maskSum[6:8]),
+		tsBaseS2C:   binary.BigEndian.Uint32(maskSum[8:12]),
+		rtcpBaseC2S: binary.BigEndian.Uint32(maskSum[12:16]),
+		rtcpBaseS2C: binary.BigEndian.Uint32(maskSum[16:20]),
 		aead:        aead,
 	}, nil
 }
 
-// Key returns the raw 32-byte session key (used for STUN MESSAGE-INTEGRITY).
-func (c *Codec) Key() []byte {
-	return c.key
+// STUNKey returns the domain-separated 32-byte key used for STUN MESSAGE-INTEGRITY.
+func (c *Codec) STUNKey() []byte {
+	return c.stunKey
+}
+
+func (c *Codec) ssrcForDir(dir uint8) uint32 {
+	if dir == DirClientToServer {
+		return c.SessionID
+	}
+	return c.ssrcS2C
 }
 
 func (c *Codec) rtpBases(dir uint8) (uint16, uint32) {
@@ -255,7 +284,7 @@ func (c *Codec) Seal(dst []byte, dir uint8, seq uint64, frameType uint8, payload
 	hdr[1] = ptByte
 	binary.BigEndian.PutUint16(hdr[2:4], wireSeq)
 	binary.BigEndian.PutUint32(hdr[4:8], wireTS)
-	binary.BigEndian.PutUint32(hdr[8:12], c.SessionID)
+	binary.BigEndian.PutUint32(hdr[8:12], c.ssrcForDir(dir))
 
 	// Place plaintext right after header and encrypt in-place (supported by Go AEAD).
 	plain := dst[OuterHeaderLen : OuterHeaderLen+plainLen]
@@ -309,7 +338,7 @@ func (c *Codec) OpenInPlace(pkt []byte, expectedDir uint8) (frameType uint8, pay
 		return 0, nil, 0, ErrBadHeader
 	}
 	sid := binary.BigEndian.Uint32(pkt[8:12])
-	if sid != c.SessionID {
+	if sid != c.ssrcForDir(expectedDir) {
 		return 0, nil, 0, ErrBadHeader
 	}
 
@@ -338,54 +367,53 @@ func IsRTCPPacket(pkt []byte) bool {
 	return len(pkt) >= 8+4+AEADTagLen && (pkt[0]&0xC0) == 0x80 && (pkt[1] == RTCPTypeSR || pkt[1] == RTCPTypeRR)
 }
 
-// SealRTCP encodes an RFC 3550 / RFC 3711 SRTCP-formatted Sender Report (server->client, 64B)
-// or Receiver Report (client->server, 40B) with RC=1, matching SSRC, and the 4-byte SRTCP index
-// (with E-bit set) placed immediately before the 16-byte authentication tag.
+// SealRTCP encodes an RFC 3550 / RFC 3711 SRTCP-formatted Receiver Report (client->server)
+// or Sender Report (server->client) with RC=1 and RFC-exact RTCP length excluding the SRTCP trailer:
+//   - RR (RC=1): 32B RTCP (8B hdr + 24B report block, length=7) + 4B SRTCP index + 16B tag = 52B
+//   - SR (RC=1): 52B RTCP (8B hdr + 20B sender info + 24B report block, length=12) + 4B SRTCP index + 16B tag = 72B
 func (c *Codec) SealRTCP(dst []byte, dir uint8, rtcpSeq uint64, payload []byte) []byte {
-	// Asymmetric RFC-realistic lengths: RR (RC=1) = 40B, SR (RC=1) = 64B (both 32-bit aligned).
 	const rtcpHdrLen = 8
 	const srtcpIdxLen = 4
-	plainLen := 12 // 8 + 12 + 4 + 16 = 40 bytes for RR
+	rtcpBodyLen := 24 // 8 + 24 = 32B RTCP RR (length = 7)
 	rtcpType := RTCPTypeRR
 	rtcpDir := DirRTCPC2S
 	idxBase := c.rtcpBaseC2S
 	if dir == DirServerToClient {
-		plainLen = 36 // 8 + 36 + 4 + 16 = 64 bytes for SR
+		rtcpBodyLen = 44 // 8 + 20 + 24 = 52B RTCP SR (length = 12)
 		rtcpType = RTCPTypeSR
 		rtcpDir = DirRTCPS2C
 		idxBase = c.rtcpBaseS2C
 	}
-	total := rtcpHdrLen + plainLen + srtcpIdxLen + AEADTagLen
+	rtcpPktLen := rtcpHdrLen + rtcpBodyLen
+	total := rtcpPktLen + srtcpIdxLen + AEADTagLen
 	if cap(dst) < total {
 		dst = make([]byte, total)
 	}
 	dst = dst[:total]
 
-	// 8-byte RFC 3550 RTCP header: V=2, P=0, RC=1 (0x81), PT=200/201, length=(total/4)-1, SSRC.
+	// 8-byte RFC 3550 RTCP header: V=2, P=0, RC=1 (0x81), PT=200/201, length=(rtcpPktLen/4)-1, SSRC.
 	dst[0] = 0x81
 	dst[1] = rtcpType
-	binary.BigEndian.PutUint16(dst[2:4], uint16(total/4-1))
-	binary.BigEndian.PutUint32(dst[4:8], c.SessionID)
+	binary.BigEndian.PutUint16(dst[2:4], uint16(rtcpPktLen/4-1))
+	binary.BigEndian.PutUint32(dst[4:8], c.ssrcForDir(dir))
 
-	// 4-byte SRTCP index with E-bit (0x80000000) placed right before the 16-byte AEAD tag (RFC 3711 §3.4).
+	// 4-byte SRTCP index with E-bit (0x80000000) placed immediately after the RTCP packet, before the tag (RFC 3711 §3.4).
 	idxVal := uint32(0x80000000) | ((idxBase + uint32(rtcpSeq)) & 0x7fffffff)
 	var aad [rtcpHdrLen + srtcpIdxLen]byte
 	copy(aad[:rtcpHdrLen], dst[:rtcpHdrLen])
 	binary.BigEndian.PutUint32(aad[rtcpHdrLen:], idxVal)
 
-	// Build plaintext report body and encrypt into dst[8 : 8+plainLen], then place SRTCP index + tag.
-	plain := make([]byte, plainLen)
+	plain := make([]byte, rtcpBodyLen)
 	copy(plain, payload)
 	nonce := makeNonce(rtcpDir, c.Epoch, uint64(uint32(rtcpSeq)&0x7fffffff))
 	sealed := c.aead.Seal(nil, nonce[:], plain, aad[:])
-	// sealed = ciphertext[plainLen] || tag[16]
-	copy(dst[rtcpHdrLen:rtcpHdrLen+plainLen], sealed[:plainLen])
-	binary.BigEndian.PutUint32(dst[rtcpHdrLen+plainLen:rtcpHdrLen+plainLen+srtcpIdxLen], idxVal)
-	copy(dst[rtcpHdrLen+plainLen+srtcpIdxLen:], sealed[plainLen:])
+	copy(dst[rtcpHdrLen:rtcpPktLen], sealed[:rtcpBodyLen])
+	binary.BigEndian.PutUint32(dst[rtcpPktLen:rtcpPktLen+srtcpIdxLen], idxVal)
+	copy(dst[rtcpPktLen+srtcpIdxLen:], sealed[rtcpBodyLen:])
 	return dst
 }
 
-// OpenRTCPInPlace authenticates and verifies replay on an incoming RFC 3711 SRTCP-formatted packet.
+// OpenRTCPInPlace authenticates and verifies replay on an incoming RFC 3550/3711 SRTCP-formatted packet.
 func (c *Codec) OpenRTCPInPlace(pkt []byte, expectedDir uint8) error {
 	const rtcpHdrLen = 8
 	const srtcpIdxLen = 4
@@ -403,16 +431,17 @@ func (c *Codec) OpenRTCPInPlace(pkt []byte, expectedDir uint8) error {
 	if pkt[0] != 0x81 || pkt[1] != expectedType {
 		return ErrBadHeader
 	}
-	if int(binary.BigEndian.Uint16(pkt[2:4])+1)*4 != len(pkt) {
-		return ErrBadHeader
-	}
-	if binary.BigEndian.Uint32(pkt[4:8]) != c.SessionID {
-		return ErrBadHeader
-	}
 	tagOff := len(pkt) - AEADTagLen
 	idxOff := tagOff - srtcpIdxLen
 	if idxOff <= rtcpHdrLen {
 		return ErrShortPacket
+	}
+	// RFC 3550 length covers only the RTCP packet itself (excluding SRTCP index and auth tag).
+	if int(binary.BigEndian.Uint16(pkt[2:4])+1)*4 != idxOff {
+		return ErrBadHeader
+	}
+	if binary.BigEndian.Uint32(pkt[4:8]) != c.ssrcForDir(expectedDir) {
+		return ErrBadHeader
 	}
 	idxVal := binary.BigEndian.Uint32(pkt[idxOff:tagOff])
 	if (idxVal & 0x80000000) == 0 {
@@ -424,7 +453,6 @@ func (c *Codec) OpenRTCPInPlace(pkt []byte, expectedDir uint8) error {
 	copy(aad[:rtcpHdrLen], pkt[:rtcpHdrLen])
 	binary.BigEndian.PutUint32(aad[rtcpHdrLen:], idxVal)
 
-	// Reassemble ciphertext||tag for Go AEAD.Open.
 	ctLen := idxOff - rtcpHdrLen
 	combined := make([]byte, ctLen+AEADTagLen)
 	copy(combined[:ctLen], pkt[rtcpHdrLen:idxOff])

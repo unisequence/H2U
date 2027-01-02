@@ -67,7 +67,8 @@ Every new UDP port (initial connect and every hop) is verified with a STUN Bindi
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
-- **Key-derived bases:** `SHA-256("h2u-rtp-mask-v2" || key)` derives random initial `seqBase` (`uint16`), `tsBase` (`uint32`), and `rtcpBase` (`uint32`) per direction so no packet starts with leading zero counters.
+- **Domain-separated subkeys:** `SHA-256("h2u-aead-v3" || key)` derives the `ChaCha20-Poly1305` key, `SHA-256("h2u-stun-v3" || key)` derives the STUN `MESSAGE-INTEGRITY` key, and `SHA-256("h2u-mask-v3" || key)` derives distinct per-direction `ssrcS2C`, `seqBase`, `tsBase`, and `rtcpBase`.
+- **Distinct per-direction SSRCs:** Client->Server packets carry `wireSSRC`; Server->Client packets carry the derived `ssrcS2C`.
 - **Timestamp & Marker bit:** `wireTS = tsBase + floor(elapsed_ms / 33) * 3000` (30fps video cadence). `M=1` (`b[1] |= 0x80`) is set on sub-MTU packets (`len(payload) < 1100`).
 - **Sequence & ROC (RFC 3711 Appendix A):** `wireSeq = seqBase + uint16(seq)`. Receivers maintain a 32-bit Rollover Counter (`rxROC`) and highest seen 16-bit sequence (`rxMaxSeq`) to reconstruct the full 48-bit packet index before AEAD decryption, updating `rxROC`/`rxMaxSeq` only after authentication succeeds.
 - **AEAD Nonce (12 bytes):** `[dir (1B)][epoch[16..0] (3B)][seq (8B BE)]` where `dir = 0x01` (C->S) or `0x02` (S->C).
@@ -85,8 +86,8 @@ Every new UDP port (initial connect and every hop) is verified with a STUN Bindi
 
 Client and server transmit SRTCP reports on independent jittered timers (client RR every 3–6s, server SR every 4–8s; no synchronous 1-RTT echo):
 
-- **Client -> Server (Receiver Report, 40 bytes):** `b[0]=0x81` (`V=2, RC=1`), `b[1]=201`, `length=9` (`(40/4)-1`), `SSRC`, 12B encrypted body, 4B SRTCP index with `E`-bit (`0x80000000`) set, 16B Poly1305 tag.
-- **Server -> Client (Sender Report, 64 bytes):** `b[0]=0x81`, `b[1]=200`, `length=15` (`(64/4)-1`), `SSRC`, 36B encrypted body, 4B SRTCP index with `E`-bit set, 16B Poly1305 tag.
+- **Client -> Server (Receiver Report, 52 bytes total):** 32B RFC 3550 RR (`b[0]=0x81`, `b[1]=201`, `length=7`, `ssrcC2S`, 24B encrypted report block) + 4B SRTCP index with `E`-bit (`0x80000000`) + 16B Poly1305 tag.
+- **Server -> Client (Sender Report, 72 bytes total):** 52B RFC 3550 SR (`b[0]=0x81`, `b[1]=200`, `length=12`, `ssrcS2C`, 44B encrypted sender info + report block) + 4B SRTCP index with `E`-bit + 16B Poly1305 tag.
 - Separate nonce directions (`0x03` C->S, `0x04` S->C) and a separate 2048-packet replay window ensure zero nonce overlap with RTP.
 
 ---

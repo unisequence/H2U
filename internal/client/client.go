@@ -345,8 +345,10 @@ func (c *Client) connectUDP() error {
 
 func (c *Client) connectH2Fallback() error {
 	pr, pw := io.Pipe()
-	req, err := http.NewRequest(http.MethodPost, c.cfg.ServerURL+proto.PathStream, pr)
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.cfg.ServerURL+proto.PathStream, pr)
 	if err != nil {
+		reqCancel()
 		_ = pr.Close()
 		_ = pw.Close()
 		return err
@@ -354,13 +356,19 @@ func (c *Client) connectH2Fallback() error {
 	req.Header.Set(proto.HeaderAuth, c.cfg.PSK)
 	req.Header.Set("Content-Type", "application/octet-stream")
 
+	// Guard response-header wait with a 10s timeout so reconnectMu can never deadlock on a stalled proxy,
+	// while keeping the stream context alive once 200 OK headers arrive.
+	hdrTimer := time.AfterFunc(10*time.Second, reqCancel)
 	resp, err := c.httpClient.Do(req)
+	hdrTimer.Stop()
 	if err != nil {
+		reqCancel()
 		_ = pr.Close()
 		_ = pw.Close()
 		return err
 	}
 	if resp.StatusCode != http.StatusOK {
+		reqCancel()
 		_ = resp.Body.Close()
 		_ = pr.Close()
 		_ = pw.Close()
@@ -368,6 +376,7 @@ func (c *Client) connectH2Fallback() error {
 	}
 
 	conn := proto.NewH2StreamConn(resp.Body, pw, nil, func() error {
+		reqCancel()
 		return pw.Close()
 	})
 	smuxSess, err := smux.Client(conn, proto.SmuxConfig())

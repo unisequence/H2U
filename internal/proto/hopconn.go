@@ -37,12 +37,13 @@ func (a VirtualAddr) Network() string { return "h2u" }
 func (a VirtualAddr) String() string  { return "h2u-peer" }
 
 type udpSlot struct {
-	conn    *net.UDPConn
-	codec   *Codec
-	peer    *net.UDPAddr // for client: fixed server UDP addr; for server: learned from peer
-	seq     atomic.Uint64
-	rtcpSeq atomic.Uint64
-	done    chan struct{}
+	conn     *net.UDPConn
+	codec    *Codec
+	peer     *net.UDPAddr // for client: fixed server UDP addr; for server: learned once on STUN, roamed only via RTP/RTCP
+	seenSTUN map[[12]byte]struct{}
+	seq      atomic.Uint64
+	rtcpSeq  atomic.Uint64
+	done     chan struct{}
 }
 
 type probeWaiter struct {
@@ -71,8 +72,10 @@ type HopConn struct {
 	// kcpRx feeds FrameKCP payloads to kcp-go's ReadFrom loop.
 	kcpRx chan kcpPacket
 
-	// Optional callback for FrameUDP (raw UDP datagram proxying).
-	onUDP func(payload []byte)
+	// Optional callback for FrameUDP (raw UDP datagram proxying), drained in FIFO order by udpWorker.
+	onUDP   func(payload []byte)
+	udpRx   chan []byte
+	udpOnce sync.Once
 
 	// Optional callback for in-band control frames (FrameHopReq, FrameHopResp, FrameClose).
 	onControl func(frameType uint8, payload []byte)
@@ -103,6 +106,7 @@ func NewHopConn(sessionID uint32, isServer bool, conn *net.UDPConn, codec *Codec
 		outDir:    outDir,
 		inDir:     inDir,
 		kcpRx:     make(chan kcpPacket, 512),
+		udpRx:     make(chan []byte, 256),
 		probes:    make(map[uint32]*probeWaiter),
 		closeCh:   make(chan struct{}),
 	}
@@ -137,11 +141,33 @@ func (h *HopConn) serverRTCPLoop() {
 	}
 }
 
-// SetUDPHandler registers a callback for FrameUDP payloads.
+// SetUDPHandler registers a callback for FrameUDP payloads, executed in FIFO order on a dedicated worker
+// so DNS/relay latency never stalls readLoop and UDP datagrams are not reordered.
 func (h *HopConn) SetUDPHandler(fn func(payload []byte)) {
 	h.mu.Lock()
 	h.onUDP = fn
 	h.mu.Unlock()
+	if fn != nil {
+		h.udpOnce.Do(func() {
+			go h.udpWorker()
+		})
+	}
+}
+
+func (h *HopConn) udpWorker() {
+	for {
+		select {
+		case <-h.closeCh:
+			return
+		case cp := <-h.udpRx:
+			h.mu.RLock()
+			fn := h.onUDP
+			h.mu.RUnlock()
+			if fn != nil {
+				fn(cp)
+			}
+		}
+	}
 }
 
 // SetControlHandler registers a callback for in-band control frames (FrameHopReq, FrameHopResp, FrameClose).
@@ -292,6 +318,56 @@ func (h *HopConn) PrepareHopServer(conn *net.UDPConn, codec *Codec, grace time.D
 	}
 }
 
+// bindSTUNServerSlot handles an authenticated STUN Binding Request on the server side.
+// Prevents STUN replay hijack:
+//   - Rejects duplicate txIDs from a different peer address.
+//   - Once slot.peer is already bound on an active slot, STUN from a different address is rejected
+//     (NAT roaming is allowed only via replay-protected RTP/RTCP packets).
+func (h *HopConn) bindSTUNServerSlot(slot *udpSlot, txID [12]byte, addr *net.UDPAddr) bool {
+	h.mu.Lock()
+	if slot.peer != nil && !udpAddrEqual(slot.peer, addr) {
+		h.mu.Unlock()
+		return false
+	}
+	if slot.seenSTUN == nil {
+		slot.seenSTUN = make(map[[12]byte]struct{}, 8)
+	}
+	if _, dup := slot.seenSTUN[txID]; dup {
+		// Allow idempotent retransmit ONLY from the already-bound peer address (e.g. if STUN response was lost).
+		ok := slot.peer != nil && udpAddrEqual(slot.peer, addr)
+		h.mu.Unlock()
+		return ok
+	}
+	if len(slot.seenSTUN) < 64 {
+		slot.seenSTUN[txID] = struct{}{}
+	}
+	if slot.peer == nil {
+		slot.peer = addr
+	}
+	promote := h.pending == slot
+	var oldPrev, oldActive *udpSlot
+	if promote {
+		oldPrev = h.previous
+		oldActive = h.active
+		h.previous = oldActive
+		h.active = slot
+		h.pending = nil
+	}
+	h.mu.Unlock()
+
+	if promote {
+		h.retireOldSlots(oldPrev, oldActive)
+	}
+	return true
+}
+
+func udpAddrEqual(a, b *net.UDPAddr) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Port == b.Port && a.IP.Equal(b.IP)
+}
+
 func (h *HopConn) promotePendingServerSlot(slot *udpSlot, peer *net.UDPAddr) {
 	h.mu.Lock()
 	slot.peer = peer
@@ -306,6 +382,10 @@ func (h *HopConn) promotePendingServerSlot(slot *udpSlot, peer *net.UDPAddr) {
 	h.pending = nil
 	h.mu.Unlock()
 
+	h.retireOldSlots(oldPrev, oldActive)
+}
+
+func (h *HopConn) retireOldSlots(oldPrev, oldActive *udpSlot) {
 	if oldPrev != nil {
 		_ = oldPrev.conn.Close()
 	}
@@ -357,7 +437,7 @@ func (h *HopConn) HopClient(newConn *net.UDPConn, newCodec *Codec, newPeer *net.
 	}
 	go h.readLoop(cand)
 
-	stunReq := BuildSTUNBindingRequest(newCodec.Key(), txID)
+	stunReq := BuildSTUNBindingRequest(newCodec.STUNKey(), txID)
 
 	// Send STUN Binding Requests with jittered spacing (260..440ms) until authenticated response arrives.
 	deadline := time.NewTimer(probeTimeout)
@@ -446,7 +526,7 @@ func (h *HopConn) ProbeInitial(timeout time.Duration) error {
 		h.probeMu.Unlock()
 	}()
 
-	stunReq := BuildSTUNBindingRequest(slot.codec.Key(), txID)
+	stunReq := BuildSTUNBindingRequest(slot.codec.STUNKey(), txID)
 
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
@@ -482,20 +562,22 @@ func (h *HopConn) readLoop(slot *udpSlot) {
 		// 1. RFC 5764 / RFC 7983 demux: STUN Binding Request / Response (first 2 bits == 00).
 		if IsSTUNPacket(pkt) {
 			if h.isServer {
-				txID, ok := VerifySTUNBindingRequest(pkt, slot.codec.Key())
+				txID, ok := VerifySTUNBindingRequest(pkt, slot.codec.STUNKey())
 				if !ok {
 					continue
 				}
+				if !h.bindSTUNServerSlot(slot, txID, addr) {
+					continue
+				}
 				h.lastRxUnix.Store(time.Now().UnixNano())
-				h.promotePendingServerSlot(slot, addr)
-				resp := BuildSTUNBindingResponse(slot.codec.Key(), txID, addr)
+				resp := BuildSTUNBindingResponse(slot.codec.STUNKey(), txID, addr)
 				_, _ = slot.conn.WriteToUDP(resp, addr)
 				h.lastTxUnix.Store(time.Now().UnixNano())
 			} else {
 				h.probeMu.Lock()
 				w := h.probes[slot.codec.Epoch]
 				h.probeMu.Unlock()
-				if w != nil && VerifySTUNBindingResponse(pkt, slot.codec.Key(), w.txID) {
+				if w != nil && VerifySTUNBindingResponse(pkt, slot.codec.STUNKey(), w.txID) {
 					h.lastRxUnix.Store(time.Now().UnixNano())
 					select {
 					case w.ch <- struct{}{}:
@@ -543,13 +625,11 @@ func (h *HopConn) readLoop(slot *udpSlot) {
 			}
 		case FrameUDP:
 			h.dataBytes.Add(uint64(len(payload)))
-			h.mu.RLock()
-			fn := h.onUDP
-			h.mu.RUnlock()
-			if fn != nil {
-				cp := make([]byte, len(payload))
-				copy(cp, payload)
-				go fn(cp)
+			cp := make([]byte, len(payload))
+			copy(cp, payload)
+			select {
+			case h.udpRx <- cp:
+			default:
 			}
 		case FrameKeepalive:
 			if h.isServer {

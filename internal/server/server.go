@@ -576,7 +576,8 @@ func (s *Server) handleInBandControl(sess *activeSession, frameType uint8, paylo
 }
 
 func (s *Server) handleHop(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || !s.checkAuth(r) {
+	user, ok := s.authenticate(r)
+	if r.Method != http.MethodPost || !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -587,10 +588,14 @@ func (s *Server) handleHop(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	sess, ok := s.sessions[req.SessionID]
+	sess, exists := s.sessions[req.SessionID]
 	s.mu.Unlock()
-	if !ok {
+	if !exists {
 		http.Error(w, "session not found", http.StatusGone)
+		return
+	}
+	if sess.user != user.name {
+		http.NotFound(w, r)
 		return
 	}
 
@@ -604,7 +609,8 @@ func (s *Server) handleHop(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClose(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || !s.checkAuth(r) {
+	user, ok := s.authenticate(r)
+	if r.Method != http.MethodPost || !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -612,15 +618,17 @@ func (s *Server) handleClose(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
 
 	s.mu.Lock()
-	sess, ok := s.sessions[req.SessionID]
-	if ok {
+	sess, exists := s.sessions[req.SessionID]
+	if exists && sess.user == user.name {
 		delete(s.sessions, req.SessionID)
+	} else {
+		exists = false
 	}
 	s.mu.Unlock()
 
-	if ok {
+	if exists {
 		sess.close()
-		log.Printf("[server] session %08x closed by client", req.SessionID)
+		log.Printf("[server] session %08x [%s] closed by client", req.SessionID, user.name)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -666,6 +674,10 @@ func (s *Server) handleFallbackStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+
+	// Required for HTTP/1.1 full-duplex streaming behind nginx (proxy_http_version 1.1):
+	// prevents net/http from draining up to 256 KiB of request body before flushing 200 OK.
+	_ = http.NewResponseController(w).EnableFullDuplex()
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
