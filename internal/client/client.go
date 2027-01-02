@@ -41,7 +41,7 @@ type Config struct {
 	ForceFallback bool   `json:"force_fallback"` // force HTTP/2 fallback (skip UDP, useful for testing)
 	HopMinSec     int    `json:"hop_min_sec"`    // override server hop interval (0 = use server default)
 	HopMaxSec     int    `json:"hop_max_sec"`
-	HopMB         int    `json:"hop_mb"`         // also hop after transferring N MiB (0 = disabled, default 500)
+	HopMB         int    `json:"hop_mb"`         // also hop after transferring N MiB (0 = default 500, < 0 = disabled)
 	KCPWindow     int    `json:"kcp_wnd"`        // KCP send/recv window in packets (0 = 1024)
 	DataShards    int    `json:"data_shards"`    // optional FEC data shards (must match server)
 	ParityShards  int    `json:"parity_shards"`  // optional FEC parity shards (must match server)
@@ -75,6 +75,7 @@ type Client struct {
 	udpMu      sync.RWMutex
 	udpFlows   map[uint32]chan udpRecvItem
 
+	hopMu     sync.Mutex
 	hopRespMu sync.Mutex
 	hopRespCh chan proto.HopResponse
 
@@ -511,6 +512,9 @@ func (c *Client) requestHopInBand(hc *proto.HopConn, epoch uint32) (proto.HopRes
 // ForceHop triggers an immediate make-before-break UDP port & key hop.
 // Negotiates in-band over the active UDP tunnel (zero HTTP/2 traffic); falls back to HTTP/2 /hop only on timeout.
 func (c *Client) ForceHop() error {
+	c.hopMu.Lock()
+	defer c.hopMu.Unlock()
+
 	c.mu.RLock()
 	mode := c.mode
 	sid := c.sessionID

@@ -60,10 +60,7 @@ type StreamTarget struct {
 
 // Timing defaults.
 const (
-	KeepaliveMin      = 20 * time.Second
-	KeepaliveMax      = 25 * time.Second
 	UDPProbeTimeout   = 2500 * time.Millisecond
-	UDPDeadTimeout    = 4 * time.Second
 	HopGracePeriod    = 6 * time.Second
 	FallbackRetryInit = 30 * time.Second
 	FallbackRetryMax  = 5 * time.Minute

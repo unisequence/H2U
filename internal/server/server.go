@@ -51,6 +51,8 @@ type Config struct {
 	ParityShards int                   `json:"parity_shards"` // optional Reed-Solomon FEC parity shards (0 = disabled)
 }
 
+const maxUDPFlowsPerSession = 256
+
 type udpOutItem struct {
 	host string
 	port uint16
@@ -125,6 +127,10 @@ func (s *activeSession) handleUDPDatagram(payload []byte) {
 	}
 	fl, ok := s.udpFlows[flowID]
 	if !ok {
+		if len(s.udpFlows) >= maxUDPFlowsPerSession {
+			s.mu.Unlock()
+			return
+		}
 		c, err := net.ListenUDP("udp", nil)
 		if err != nil {
 			s.mu.Unlock()
@@ -213,6 +219,7 @@ type Server struct {
 	cfg      Config
 	mu       sync.Mutex
 	sessions map[uint32]*activeSession
+	h2Active map[string]int
 	authMu   sync.RWMutex
 	users    []authEntry
 	httpSrv  *http.Server
@@ -241,6 +248,7 @@ func New(cfg Config) *Server {
 	s := &Server{
 		cfg:      cfg,
 		sessions: make(map[uint32]*activeSession),
+		h2Active: make(map[string]int),
 	}
 	s.setUsersLocked(buildAuthList(cfg.PSK, cfg.Users, cfg.UsersFile))
 	return s
@@ -447,10 +455,17 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sid := binary.BigEndian.Uint32(randBytes(4))
-	if sid == 0 {
-		sid = 1
+	var sid uint32
+	s.mu.Lock()
+	for {
+		sid = binary.BigEndian.Uint32(randBytes(4))
+		if sid != 0 {
+			if _, exists := s.sessions[sid]; !exists {
+				break
+			}
+		}
 	}
+	s.mu.Unlock()
 	pt := uint8(0x60 + (randBytes(1)[0] & 0x1f))
 	key := randBytes(32)
 	epoch := uint32(1)
@@ -705,9 +720,34 @@ func (s *Server) serveKCPSession(sess *activeSession) {
 }
 
 func (s *Server) handleFallbackStream(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || !s.checkAuth(r) {
+	user, ok := s.authenticate(r)
+	if r.Method != http.MethodPost || !ok {
 		http.NotFound(w, r)
 		return
+	}
+	if user.maxSessions > 0 {
+		s.mu.Lock()
+		active := s.h2Active[user.name]
+		for _, sess := range s.sessions {
+			if sess.user == user.name {
+				active++
+			}
+		}
+		if active >= user.maxSessions {
+			s.mu.Unlock()
+			http.Error(w, "too many sessions", http.StatusTooManyRequests)
+			return
+		}
+		s.h2Active[user.name]++
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			s.h2Active[user.name]--
+			if s.h2Active[user.name] <= 0 {
+				delete(s.h2Active, user.name)
+			}
+			s.mu.Unlock()
+		}()
 	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {

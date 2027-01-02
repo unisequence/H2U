@@ -72,7 +72,7 @@ func ParseURI(raw, listen string) (Config, error) {
 		}
 	}
 	if v := q.Get("hop_mb"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+		if n, err := strconv.Atoi(v); err == nil {
 			cfg.HopMB = n
 		}
 	}
