@@ -319,44 +319,34 @@ func (h *HopConn) PrepareHopServer(conn *net.UDPConn, codec *Codec, grace time.D
 }
 
 // bindSTUNServerSlot handles an authenticated STUN Binding Request on the server side.
-// Prevents STUN replay hijack:
-//   - Rejects duplicate txIDs from a different peer address.
-//   - Once slot.peer is already bound on an active slot, STUN from a different address is rejected
+// Prevents STUN replay hijack and pending-hop race:
+//   - On an already-active slot with a bound peer, STUN from a different address is rejected
 //     (NAT roaming is allowed only via replay-protected RTP/RTCP packets).
+//   - On a pending hop slot, STUN only responds with XOR-MAPPED-ADDRESS and does NOT promote
+//     pending -> active; promotion happens only on the first authenticated RTP/RTCP packet
+//     under the new epoch key (which the client sends only after receiving the STUN response).
 func (h *HopConn) bindSTUNServerSlot(slot *udpSlot, txID [12]byte, addr *net.UDPAddr) bool {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.pending == slot {
+		// Pending hop slot: reply to authenticated STUN without promoting or retiring old active slot.
+		return true
+	}
 	if slot.peer != nil && !udpAddrEqual(slot.peer, addr) {
-		h.mu.Unlock()
 		return false
 	}
 	if slot.seenSTUN == nil {
 		slot.seenSTUN = make(map[[12]byte]struct{}, 8)
 	}
 	if _, dup := slot.seenSTUN[txID]; dup {
-		// Allow idempotent retransmit ONLY from the already-bound peer address (e.g. if STUN response was lost).
-		ok := slot.peer != nil && udpAddrEqual(slot.peer, addr)
-		h.mu.Unlock()
-		return ok
+		return slot.peer != nil && udpAddrEqual(slot.peer, addr)
 	}
 	if len(slot.seenSTUN) < 64 {
 		slot.seenSTUN[txID] = struct{}{}
 	}
 	if slot.peer == nil {
 		slot.peer = addr
-	}
-	promote := h.pending == slot
-	var oldPrev, oldActive *udpSlot
-	if promote {
-		oldPrev = h.previous
-		oldActive = h.active
-		h.previous = oldActive
-		h.active = slot
-		h.pending = nil
-	}
-	h.mu.Unlock()
-
-	if promote {
-		h.retireOldSlots(oldPrev, oldActive)
 	}
 	return true
 }

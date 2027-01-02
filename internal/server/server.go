@@ -51,8 +51,16 @@ type Config struct {
 	ParityShards int                   `json:"parity_shards"` // optional Reed-Solomon FEC parity shards (0 = disabled)
 }
 
+type udpOutItem struct {
+	host string
+	port uint16
+	data []byte
+}
+
 type udpFlow struct {
 	conn     *net.UDPConn
+	txCh     chan udpOutItem
+	done     chan struct{}
 	lastUsed time.Time
 }
 
@@ -97,17 +105,15 @@ func (s *activeSession) close() {
 	}
 }
 
-// handleUDPDatagram relays an incoming FrameUDP datagram to its real UDP destination
-// and pipes replies back to the client via HopConn (bypassing KCP for zero latency).
+// handleUDPDatagram enqueues an incoming FrameUDP datagram onto its per-flow FIFO worker
+// (avoiding cross-flow DNS blocking while preserving datagram order per flow).
 func (s *activeSession) handleUDPDatagram(payload []byte) {
 	flowID, host, port, data, err := proto.DecodeUDPFrame(payload)
 	if err != nil {
 		return
 	}
-	dstAddr, err := net.ResolveUDPAddr("udp", socks5.FormatHostPort(host, port))
-	if err != nil {
-		return
-	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
 
 	s.mu.Lock()
 	if s.closed {
@@ -124,19 +130,53 @@ func (s *activeSession) handleUDPDatagram(payload []byte) {
 			s.mu.Unlock()
 			return
 		}
-		fl = &udpFlow{conn: c, lastUsed: time.Now()}
+		fl = &udpFlow{
+			conn:     c,
+			txCh:     make(chan udpOutItem, 64),
+			done:     make(chan struct{}),
+			lastUsed: time.Now(),
+		}
 		s.udpFlows[flowID] = fl
+		go s.writeUDPFlow(fl)
 		go s.readUDPFlow(flowID, fl)
 	} else {
 		fl.lastUsed = time.Now()
 	}
 	s.mu.Unlock()
 
-	_, _ = fl.conn.WriteToUDP(data, dstAddr)
+	select {
+	case fl.txCh <- udpOutItem{host: host, port: port, data: cp}:
+	default:
+	}
+}
+
+func (s *activeSession) writeUDPFlow(fl *udpFlow) {
+	cache := make(map[string]*net.UDPAddr, 4)
+	for {
+		select {
+		case <-fl.done:
+			return
+		case item := <-fl.txCh:
+			target := socks5.FormatHostPort(item.host, item.port)
+			dstAddr, ok := cache[target]
+			if !ok {
+				var err error
+				dstAddr, err = net.ResolveUDPAddr("udp", target)
+				if err != nil {
+					continue
+				}
+				if len(cache) < 64 {
+					cache[target] = dstAddr
+				}
+			}
+			_, _ = fl.conn.WriteToUDP(item.data, dstAddr)
+		}
+	}
 }
 
 func (s *activeSession) readUDPFlow(flowID uint32, fl *udpFlow) {
 	defer func() {
+		close(fl.done)
 		_ = fl.conn.Close()
 		s.mu.Lock()
 		if s.udpFlows != nil && s.udpFlows[flowID] == fl {
